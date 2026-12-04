@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+*.db
+*.tar.gz
+/data/
+secret.key

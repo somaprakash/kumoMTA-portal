@@ -1,0 +1,23 @@
+[Unit]
+Description=KumoPortal - web control panel for KumoMTA
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=kumoportal
+Group=kumoportal
+WorkingDirectory=/opt/kumoportal
+Environment=KUMOPORTAL_DATA=/var/lib/kumoportal
+Environment=KUMOPORTAL_HOST=0.0.0.0
+Environment=KUMOPORTAL_PORT=8090
+# Optional: set the first admin password instead of a generated one
+# Environment=KUMOPORTAL_ADMIN_PASSWORD=change-me-now
+ExecStart=/usr/bin/python3 -m kumoportal --self-signed
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=false
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

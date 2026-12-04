@@ -1,0 +1,172 @@
+"""Run with:  python3 -m unittest discover -s tests"""
+import os
+import sys
+import tempfile
+import tomllib
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+from kumoportal import generator as g  # noqa: E402
+from kumoportal import scripts  # noqa: E402
+from kumoportal.executor import Executor  # noqa: E402
+
+SAMPLE = {
+    "hostname": "mta.example.com",
+    "sources": [
+        {"name": "ip-1", "source_address": "203.0.113.10", "ehlo_domain": "mta1.example.com"},
+        {"name": "ip-2", "source_address": "2001:db8::2", "ehlo_domain": "mta2.example.com"},
+        {"name": "ip-3", "source_address": "203.0.113.12", "enabled": False},
+    ],
+    "pools": [{"name": "warm", "members": [{"source": "ip-1", "weight": 3}, {"source": "ip-2"}, {"source": "ip-3"}]}],
+    "tenants": [{"name": "acme", "pool": "warm"}],
+    "default_pool": "warm",
+    "dkim": [{"domain": "example.com", "selector": "s1"}],
+    "listener_domains": [{"domain": "bounce.example.com", "log_oob": True}],
+    "shaping": [{"domain": "default", "settings": {"connection_limit": "8"}},
+                {"domain": "gmail.com", "source": "ip-1", "settings": {"max_message_rate": "500 / h"}}],
+}
+
+
+class GeneratorTests(unittest.TestCase):
+    def setUp(self):
+        self.cfg = g.normalize(SAMPLE)
+        self.files = g.render_all(self.cfg)
+
+    def toml(self, name):
+        return tomllib.loads(self.files[f"{g.POLICY_DIR}/{name}"])
+
+    def test_all_toml_parses(self):
+        for path, text in self.files.items():
+            if path.endswith(".toml"):
+                tomllib.loads(text)
+
+    def test_sources_and_pools(self):
+        t = self.toml("sources.toml")
+        self.assertEqual(t["source"]["ip-1"]["source_address"], "203.0.113.10")
+        self.assertNotIn("ip-3", t["source"])  # disabled
+        self.assertEqual(t["pool"]["warm"]["ip-1"]["weight"], 3)
+        self.assertNotIn("ip-3", t["pool"]["warm"])
+
+    def test_queues(self):
+        t = self.toml("queues.toml")
+        self.assertEqual(t["tenant"]["acme"]["egress_pool"], "warm")
+        self.assertEqual(t["queue"]["default"]["egress_pool"], "warm")
+
+    def test_shaping(self):
+        t = self.toml("shaping.toml")
+        self.assertEqual(t["default"]["connection_limit"], 8)
+        self.assertEqual(t["gmail.com"]["sources"]["ip-1"]["max_message_rate"], "500/h")
+
+    def test_dkim(self):
+        t = self.toml("dkim_data.toml")
+        self.assertEqual(t["domain"]["example.com"]["filename"], "/opt/kumomta/etc/dkim/example.com/s1.key")
+
+    def test_init_lua(self):
+        lua = self.files[f"{g.POLICY_DIR}/init.lua"]
+        self.assertIn("sources:setup", lua)
+        self.assertIn('hostname = "mta.example.com"', lua)
+        self.assertIn("shaper.setup_publish()", lua)
+
+    def test_validation_errors(self):
+        bad = {"sources": [{"name": "a b", "source_address": "999.1.1.1"}],
+               "pools": [{"name": "p", "members": [{"source": "zz", "weight": -1}]}],
+               "tenants": [{"name": "t", "pool": "missing"}],
+               "shaping": [{"domain": "x.com", "settings": {"max_message_rate": "fast"}}],
+               "smtp_listen": ["nope"]}
+        with self.assertRaises(g.ConfigError) as cm:
+            g.normalize(bad)
+        msg = str(cm.exception)
+        for needle in ("a b", "999.1.1.1", "unknown source 'zz'", "missing", "fast", "nope"):
+            self.assertIn(needle, msg)
+
+    def test_injection_is_escaped(self):
+        cfg = g.normalize({"custom_init_lua": "", "hostname": "a.example.com"})
+        cfg["relay_hosts"] = ['127.0.0.1" } os.execute("x") --']  # bypass normalize on purpose
+        self.assertIn('\\"', g.render_init_lua(cfg))
+
+
+class ScriptTests(unittest.TestCase):
+    def test_deploy_script_quotes_content(self):
+        s = scripts.deploy({"/opt/kumomta/etc/policy/init.lua": "x'; rm -rf / #"})
+        self.assertNotIn("rm -rf / #", s)  # content travels base64-encoded
+
+    def test_ssh_argv(self):
+        with tempfile.TemporaryDirectory() as d:
+            argv = Executor({"mode": "ssh", "host": "10.0.0.5", "port": 2222, "username": "ops", "use_sudo": True}, d).argv()
+            self.assertEqual(argv[0], "ssh")
+            self.assertIn("2222", argv)
+            self.assertIn("ops@10.0.0.5", argv)
+            self.assertIn("sudo -n bash", argv[-1])
+
+    def test_local_run(self):
+        with tempfile.TemporaryDirectory() as d:
+            code, out = Executor({"mode": "local"}, d).run("echo hi; exit 7")
+            self.assertEqual((code, out.strip()), (7, "hi"))
+
+
+class SmtpUserTests(unittest.TestCase):
+    BASE = {"hostname": "mta.example.com",
+            "sources": [{"name": "ip-1", "source_address": "203.0.113.10"}, {"name": "ip-2", "source_address": "203.0.113.11"}],
+            "pools": [{"name": "main", "members": [{"source": "ip-1"}]}, {"name": "bulk", "members": [{"source": "ip-2"}]}],
+            "smtp_auth": {"enabled": True, "listen": ["0.0.0.0:587"]}}
+
+    def cfg(self, users):
+        import copy
+        c = copy.deepcopy(self.BASE)
+        c["smtp_users"] = users
+        return c
+
+    def test_hash_and_render(self):
+        import hashlib
+        c = g.normalize(self.cfg([{"username": "client-a", "password": "Secret12345", "pool": "main"}]))
+        u = c["smtp_users"][0]
+        self.assertNotIn("password", u)
+        self.assertEqual(hashlib.sha256((u["salt"] + "Secret12345").encode()).hexdigest(), u["hash"])
+        lua = g.render_init_lua(c)
+        self.assertIn("smtp_server_auth_plain", lua)
+        self.assertIn('listen = "0.0.0.0:587"', lua)
+        self.assertIn("relay_hosts = {  }", lua)
+        self.assertNotIn("Secret12345", lua)
+        q = tomllib.loads(g.render_queues(c))
+        self.assertEqual(q["tenant"]["__pool__main"]["egress_pool"], "main")
+
+    def test_public_config_hides_hash_and_merge_keeps_it(self):
+        stored = g.normalize(self.cfg([{"username": "client-a", "password": "Secret12345", "pool": "main"}]))
+        pub = g.public_config(stored)
+        self.assertNotIn("hash", pub["smtp_users"][0])
+        self.assertTrue(pub["smtp_users"][0]["has_password"])
+        # rename without changing password keeps the hash
+        pub["smtp_users"][0]["orig_username"] = "client-a"
+        pub["smtp_users"][0]["username"] = "client-z"
+        again = g.normalize(g.merge_secrets(pub, stored))
+        self.assertEqual(again["smtp_users"][0]["hash"], stored["smtp_users"][0]["hash"])
+
+    def test_errors(self):
+        with self.assertRaises(g.ConfigError) as cm:
+            g.normalize(self.cfg([{"username": "bad user", "password": "short", "pool": "nope"},
+                                  {"username": "x", "pool": "main"}]))
+        msg = str(cm.exception)
+        for needle in ("bad user", "at least 8", "existing pool", "'x': set a password"):
+            self.assertIn(needle, msg)
+
+    def test_auth_port_cannot_be_relay_port(self):
+        c = self.cfg([])
+        c["smtp_auth"]["listen"] = ["0.0.0.0:25"]
+        with self.assertRaises(g.ConfigError):
+            g.normalize(c)
+
+    def test_disabled_means_no_auth_code(self):
+        c = self.cfg([{"username": "a", "password": "Secret12345", "pool": "main"}])
+        c["smtp_auth"]["enabled"] = False
+        lua = g.render_init_lua(g.normalize(c))
+        self.assertNotIn("smtp_server_auth_plain", lua)
+        self.assertNotIn("0.0.0.0:587", lua)
+
+    def test_init_lua_permissions(self):
+        s = scripts.deploy({"/opt/kumomta/etc/policy/init.lua": "x", "/opt/kumomta/etc/policy/sources.toml": "y"})
+        self.assertIn("install -m 0640", s)
+
+
+if __name__ == "__main__":
+    unittest.main()

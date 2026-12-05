@@ -240,5 +240,49 @@ class ListenerConflictTests(unittest.TestCase):
         g.normalize({"smtp_listen": ["0.0.0.0:25"], "smtp_auth": {"enabled": True, "listen": ["203.0.113.12:587"]}})
 
 
+class CredentialStorageTests(unittest.TestCase):
+    def test_secretbox_roundtrip_and_tamper(self):
+        from kumoportal.secretbox import SecretBox
+        with tempfile.TemporaryDirectory() as d:
+            box = SecretBox(d)
+            tok = box.encrypt("YeK876DdzNgCQGcy42")
+            self.assertNotIn("YeK876", tok)
+            self.assertEqual(box.decrypt(tok), "YeK876DdzNgCQGcy42")
+            bad = tok[:-4] + ("AAAA" if not tok.endswith("AAAA") else "BBBB")
+            self.assertIsNone(box.decrypt(bad))
+            self.assertIsNone(SecretBox(tempfile.mkdtemp()).decrypt(tok))  # other key
+
+    def test_encrypted_copy_survives_save_but_never_reaches_browser(self):
+        base = {"sources": [{"name": "a", "source_address": "203.0.113.1"}],
+                "pools": [{"name": "p", "members": [{"source": "a"}]}],
+                "smtp_auth": {"enabled": True, "listen": ["0.0.0.0:587"]}}
+        stored = g.normalize(dict(base, smtp_users=[{"username": "u1", "password": "Secret12345", "pool": "p", "pw_enc": "v1:X"}]))
+        self.assertEqual(stored["smtp_users"][0]["pw_enc"], "v1:X")
+        pub = g.public_config(stored)
+        self.assertNotIn("pw_enc", pub["smtp_users"][0])
+        self.assertTrue(pub["smtp_users"][0]["pw_stored"])
+        pub["smtp_users"][0]["pw_enc"] = "v1:EVIL"   # browser cannot inject a value
+        again = g.normalize(g.merge_secrets(pub, stored))
+        self.assertEqual(again["smtp_users"][0]["pw_enc"], "v1:X")
+        self.assertNotIn("pw_enc", g.render_init_lua(again))
+
+
+class AuthRelayTests(unittest.TestCase):
+    def test_authenticated_users_may_relay(self):
+        c = g.normalize({"sources": [{"name": "a", "source_address": "203.0.113.1"}],
+                         "pools": [{"name": "p", "members": [{"source": "a"}]}],
+                         "listener_domains": [{"domain": "bounce.example.com", "log_oob": True}],
+                         "smtp_auth": {"enabled": True, "listen": ["0.0.0.0:587"]},
+                         "smtp_users": [{"username": "ip-203-0-113-11", "password": "Secret12345", "pool": "p"},
+                                        {"username": "off-user", "password": "Secret12345", "pool": "p", "enabled": False}]})
+        t = tomllib.loads(g.render_listener_domains(c))
+        self.assertEqual(t["*"]["relay_from_authz"], ["ip-203-0-113-11"])
+        self.assertTrue(t["bounce.example.com"]["log_oob"])
+
+    def test_no_wildcard_when_auth_disabled(self):
+        c = g.normalize({"smtp_auth": {"enabled": False}})
+        self.assertNotIn('["*"]', g.render_listener_domains(c))
+
+
 if __name__ == "__main__":
     unittest.main()

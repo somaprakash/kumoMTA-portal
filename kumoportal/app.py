@@ -19,10 +19,11 @@ import urllib.request
 
 from . import generator, scripts
 from .executor import Executor, JobManager
+from .secretbox import SecretBox
 from .store import Store, hash_password, verify_password
 
 STATIC_DIR = os.path.join(os.path.dirname(__file__), "static")
-VERSION = "1.2.1"
+VERSION = "1.3.0"
 EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
 HOST_RE = re.compile(r"^[A-Za-z0-9.:_-]{1,253}$")
 USER_RE = re.compile(r"^[a-z_][a-z0-9_.-]{0,31}$")
@@ -107,6 +108,7 @@ class Portal:
         os.makedirs(self.data_dir, mode=0o700, exist_ok=True)
         self.store = Store(os.path.join(self.data_dir, "portal.db"))
         self.jobs = JobManager(self.store, self.data_dir)
+        self.box = SecretBox(self.data_dir)
         self.login_failures = {}
         self.routes = []
         self._register()
@@ -388,23 +390,28 @@ class Portal:
             s = self._server(sid)
             code, out = Executor(s, self.data_dir).run(scripts.monitor(s["config"]), timeout=60)
             parts = dict(re.findall(r"=====(\w+)\n(.*?)(?=\n=====|\Z)", out, re.S))
-            try:
-                susp = json.loads(parts.get("SUSPENDED", "[]").strip() or "[]")
-            except ValueError:
-                susp = []
-            return {"status": parts.get("STATUS", out[-3000:]), "topq": parts.get("TOPQ", ""), "suspended": susp}
+            def js(key):
+                try:
+                    v = json.loads(parts.get(key, "[]").strip() or "[]")
+                    return v if isinstance(v, list) else []
+                except ValueError:
+                    return []
+            return {"status": parts.get("STATUS", out[-3000:]), "topq": parts.get("TOPQ", ""),
+                    "suspended": js("SUSPENDED"), "bounces": js("BOUNCES")}
 
         @r("POST", S + "/queue-action", role="admin")
         def queue_action(req, user, sid):
             s = self._server(sid)
             b = req.json()
             action, kind, target = b.get("action"), b.get("kind") or "domain", (b.get("target") or "").strip()
-            if action not in ("pause", "resume", "delete", "delete_all", "restart"):
+            if action not in ("pause", "resume", "delete", "delete_all", "restart", "cancel_bounce"):
                 raise HttpError(400, "Unknown action")
             if kind not in ("domain", "tenant", "campaign"):
                 raise HttpError(400, "Target type must be domain, tenant or campaign")
             if target not in ("", "*", "*/*", "all") and not re.match(r"^[A-Za-z0-9._@:-]{1,253}$", target):
                 raise HttpError(400, "Invalid queue target")
+            if action == "cancel_bounce" and not re.match(r"^[A-Za-z0-9-]{8,64}$", target):
+                raise HttpError(400, "Invalid bounce rule id")
             if action == "delete" and target in ("", "*", "*/*", "all"):
                 raise HttpError(400, "Enter a domain to delete, or use ALL QUEUE DELETE")
             cmd = scripts.queue_action(s["config"], action, kind, target)
@@ -424,7 +431,7 @@ class Portal:
         def put_config(req, user, sid):
             s = self._server(sid)
             try:
-                cfg = generator.normalize(generator.merge_secrets(req.json(), s["config"]))
+                cfg = generator.normalize(self._encrypt_new_passwords(generator.merge_secrets(req.json(), s["config"])))
             except generator.ConfigError as e:
                 raise HttpError(400, str(e))
             self.store.x("UPDATE servers SET config=? WHERE id=?", (json.dumps(cfg), int(sid)))
@@ -599,6 +606,11 @@ class Portal:
             if not cfg["smtp_auth"]["listen"]:
                 raise HttpError(400, "No SMTP AUTH listener configured")
             username, password = b.get("username", ""), b.get("password", "")
+            if username and not password:
+                stored = next((x for x in s["config"].get("smtp_users", []) if x.get("username") == username), None)
+                password = self.box.decrypt(stored.get("pw_enc", "")) if stored else None
+                if not password:
+                    raise HttpError(400, "No stored password for this user - type it, or Reset the user to get a viewable password")
             if not username or not password:
                 raise HttpError(400, "Enter the username and password to test")
             to = b.get("to", "")
@@ -617,6 +629,44 @@ class Portal:
                                    timeout=60, stored_script="(redacted: contains SMTP password)")
             self.store.audit(user["username"], "smtp-test", {"server": s["name"], "smtp_user": username, "to": to})
             return {"job_id": jid}
+
+        # ESP-style credentials ---------------------------------------
+        @r("GET", S + r"/smtp-users/([^/]+)/password", role="admin")
+        def smtp_user_password(req, user, sid, uname):
+            s = self._server(sid)
+            u = self._smtp_user(s, uname)
+            pw = self.box.decrypt(u.get("pw_enc", ""))
+            if pw is None:
+                raise HttpError(404, "This password was created before passwords were stored. Click Reset to make a new one you can view.")
+            self.store.audit(user["username"], "smtp_user.view_password", {"server": s["name"], "smtp_user": u["username"]})
+            return {"username": u["username"], "password": pw}
+
+        @r("POST", S + r"/smtp-users/([^/]+)/reset", role="admin")
+        def smtp_user_reset(req, user, sid, uname):
+            s = self._server(sid)
+            cfg = s["config"]
+            u = self._smtp_user(s, uname)
+            pw = self._set_password(u)
+            for i, x in enumerate(cfg["smtp_users"]):
+                if x.get("username") == u["username"]:
+                    cfg["smtp_users"][i] = u
+            self.store.x("UPDATE servers SET config=? WHERE id=?", (json.dumps(cfg), s["id"]))
+            self.store.audit(user["username"], "smtp_user.reset", {"server": s["name"], "smtp_user": u["username"]})
+            return {"username": u["username"], "password": pw, "deploy_needed": True}
+
+        @r("POST", S + "/smtp-users/reset-all", role="admin")
+        def smtp_user_reset_all(req, user, sid):
+            s = self._server(sid)
+            cfg = s["config"]
+            only_missing = bool(req.json().get("only_missing"))
+            out = []
+            for u in cfg.get("smtp_users", []):
+                if only_missing and self.box.decrypt(u.get("pw_enc", "")) is not None:
+                    continue
+                out.append({"username": u["username"], "password": self._set_password(u), "pool": u.get("pool")})
+            self.store.x("UPDATE servers SET config=? WHERE id=?", (json.dumps(cfg), s["id"]))
+            self.store.audit(user["username"], "smtp_user.reset_all", {"server": s["name"], "count": len(out)})
+            return {"users": out, "deploy_needed": bool(out)}
 
         @r("POST", S + "/tls/letsencrypt", role="admin")
         def letsencrypt(req, user, sid):
@@ -682,6 +732,28 @@ class Portal:
         if not s:
             raise HttpError(404, "Server not found")
         return s
+
+    def _encrypt_new_passwords(self, body):
+        for u in (body or {}).get("smtp_users", []) or []:
+            if u.get("password"):
+                u["pw_enc"] = self.box.encrypt(u["password"])
+        return body
+
+    def _smtp_user(self, s, uname):
+        from urllib.parse import unquote
+        uname = unquote(uname)
+        u = next((x for x in s["config"].get("smtp_users", []) if x.get("username") == uname), None)
+        if not u:
+            raise HttpError(404, "SMTP user not found (save the config first)")
+        return dict(u)
+
+    def _set_password(self, u):
+        import secrets as _s
+        import string as _st
+        pw = "".join(_s.choice(_st.ascii_letters + _st.digits) for _ in range(18))
+        u["salt"], u["hash"] = generator.hash_smtp_password(pw)
+        u["pw_enc"] = self.box.encrypt(pw)
+        return pw
 
     def _server_fields(self, b):
         out = {

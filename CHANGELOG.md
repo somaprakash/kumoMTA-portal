@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.3.0
+- **ESP-style SMTP credentials** (like SMTP.com / Mailercloud / SenderBird): 👁 Show / Copy password, Credentials card
+  (host, port, encryption, user, password, PHPMailer, .env), per-user **Test** that logs in, sends a test mail and then
+  shows the delivery result (delivered / deferred / bounced + the provider's reply), **Reset** and **Reset hidden
+  passwords** with a **Deploy now** banner. Passwords are kept encrypted in the portal (key in /var/lib/kumoportal/secret.key);
+  KumoMTA still receives salted hashes only.
+- Deploy: pre-flight checks (sending IPs exist, listen IP exists, port free), safe recovery when a restart fails
+  (reset-failed + start previous policy), clear KumoMTA error lines.
+- Save rejects conflicting listeners (e.g. 0.0.0.0:25 together with 203.0.113.12:25).
+- Fixed: empty relay_hosts table broke the 587 listener; login test now uses the configured listen IP.
+- Installer always restarts the service; the UI warns if the running service is an older version.
+
 ## 1.2.0
 - **Monitor tab (PowerMTA console style):** accounting log (date/time, IP, from, to, action, report) read from the
   KumoMTA logs, date picker, Yahoo/Gmail/Outlook/Aol/Comcast filters, search, recipient masking, sortable columns;

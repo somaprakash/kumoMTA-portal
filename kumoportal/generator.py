@@ -330,6 +330,7 @@ def normalize(cfg: dict) -> dict:
         u["enabled"] = bool(u.get("enabled", True))
         u["note"] = str(u.get("note") or "")[:200]
         u.pop("has_password", None)
+        u.pop("pw_stored", None)
     for t in out["tenants"]:
         if t.get("name", "").startswith(POOL_TENANT_PREFIX):
             err(f"tenant names may not start with {POOL_TENANT_PREFIX}")
@@ -344,6 +345,7 @@ def public_config(cfg):
     c = copy.deepcopy(cfg)
     for u in c.get("smtp_users", []):
         u["has_password"] = bool(u.pop("hash", None))
+        u["pw_stored"] = bool(u.pop("pw_enc", None))   # password viewable in the portal
         u.pop("salt", None)
     return c
 
@@ -352,11 +354,14 @@ def merge_secrets(incoming, stored):
     """Carry existing password hashes over for users whose password wasn't changed."""
     old = {u.get("username"): u for u in (stored or {}).get("smtp_users", [])}
     for u in (incoming or {}).get("smtp_users", []) or []:
+        u.pop("pw_enc", None)  # never trust an encrypted value sent by the browser
         if u.get("password"):
             continue
         src = old.get(u.get("orig_username") or u.get("username"))
         if src and src.get("hash"):
             u["salt"], u["hash"] = src["salt"], src["hash"]
+            if src.get("pw_enc"):
+                u["pw_enc"] = src["pw_enc"]
     return incoming
 
 
@@ -466,6 +471,15 @@ def render_listener_domains(c):
         lines.append(f"[{tstr(ld['domain'])}]")
         for k in ("relay_to", "log_oob", "log_arf"):
             lines.append(f"{k} = {tval(ld[k])}")
+        lines.append("")
+    # A successful SMTP AUTH does not grant relaying by itself in KumoMTA: relaying for
+    # authenticated sessions is granted with relay_from_authz. "*" is the default entry for
+    # every recipient domain (explicit entries above still take precedence).
+    users = [u["username"] for u in c.get("smtp_users", []) if u.get("enabled")]
+    if c.get("smtp_auth", {}).get("enabled") and users and not c.get("custom_init_lua", "").strip():
+        lines.append("# SMTP AUTH users (KumoPortal > SMTP Users) may relay to any domain")
+        lines.append('["*"]')
+        lines.append(f"relay_from_authz = {tval(users)}")
         lines.append("")
     return "\n".join(lines).rstrip() + "\n"
 

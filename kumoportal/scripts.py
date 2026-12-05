@@ -378,6 +378,9 @@ echo "=====TOPQ"
 {KCLI} --endpoint http://{http} queue-summary 2>&1 | head -200
 echo "=====SUSPENDED"
 curl -s -m 10 http://{http}/api/admin/suspend/v1 2>/dev/null || echo "[]"
+echo
+echo "=====BOUNCES"
+curl -s -m 10 http://{http}/api/admin/bounce/v1 2>/dev/null || echo "[]"
 """
 
 
@@ -391,11 +394,15 @@ def queue_action(cfg, action, kind="domain", target=""):
     if action == "pause":
         return f'{kc} suspend {sel} --reason "paused from KumoPortal" --duration 24h && echo "PAUSED (24h or until Resume)"'
     if action == "delete":
-        return (f'{kc} bounce {sel} --reason "deleted from KumoPortal" --duration 1m && '
+        return (f'{kc} bounce {sel} --reason "deleted from KumoPortal" --duration 20s && '
                 'echo "Queued messages are being removed (logged as AdminBounce)."')
     if action == "delete_all":
-        return (f'{kc} bounce --everything --reason "all queues deleted from KumoPortal" --duration 1m && '
+        return (f'{kc} bounce --everything --reason "all queues deleted from KumoPortal" --duration 20s && '
                 'echo "ALL queued messages are being removed."')
+    if action == "cancel_bounce":
+        body = json.dumps({"id": target})
+        return (f"curl -s -m 10 -X DELETE -H 'Content-Type: application/json' -d {q(body)} http://{http}/api/admin/bounce/v1 "
+                f"&& echo 'Bounce rule {target} cancelled - new mail is accepted again.'")
     if action == "restart":
         return "systemctl restart kumomta && sleep 2 && systemctl is-active kumomta"
     if action == "resume":

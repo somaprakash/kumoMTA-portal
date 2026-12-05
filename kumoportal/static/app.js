@@ -2,7 +2,7 @@
 /* KumoPortal single-page UI - no build step, no external dependencies. */
 
 const $app = document.getElementById('app');
-const UI_VERSION = '1.2.1';
+const UI_VERSION = '1.3.0';
 let ME = null;
 const S = { server: null, cfg: null, saved: '', dirty: false, errors: '', ptr: {}, preview: null, showDiff: true, history: [] };
 
@@ -409,7 +409,7 @@ async function monAction(action) {
   const tgt = m.target.trim();
   const confirms = {
     delete: `HEADS UP...! Delete (bounce) all queued mail for ${m.kind} "${tgt}"?`,
-    delete_all: 'HEADS UP...! Delete ALL queued mail on this server? This cannot be undone.',
+    delete_all: 'HEADS UP...! Delete ALL queued mail on this server? This cannot be undone. For the next 20 seconds new incoming mail is bounced too.',
     restart: 'HEADS UP...! Restart KumoMTA?',
     pause: `Pause sending for ${tgt && tgt !== '*' ? `${m.kind} "${tgt}"` : 'EVERYTHING'} (24h or until Resume)?`,
   };
@@ -505,7 +505,19 @@ function monDashboardView(m) {
 function monMonitoringView(m) {
   const mon = m.mon;
   const susp = (mon && mon.suspended) || [];
+  const bounces = (mon && mon.bounces) || [];
   return h('div', {},
+    bounces.length ? h('div', { class: 'ppanel', style: 'border-color:#c82333' },
+      h('div', { class: 'ph', style: 'background:#fee2e2;color:#7f1d1d' }, h('span', {}, `⚠ Active delete / bounce rules (${bounces.length}) - matching mail, including NEW mail, is being bounced`)),
+      h('table', { class: 'acct' }, h('thead', {}, h('tr', {}, ['Domain', 'Tenant', 'Campaign', 'Reason', 'Expires', ''].map((x) => h('th', {}, x)))),
+        h('tbody', {}, bounces.map((x) => h('tr', {},
+          h('td', {}, x.domain || '*'), h('td', {}, x.tenant || '*'), h('td', {}, x.campaign || '*'), h('td', {}, x.reason || ''),
+          h('td', { class: 'small' }, x.expires || x.duration || ''),
+          h('td', {}, isAdmin() ? h('button', { class: 'pbtn blue', onclick: async () => {
+            try { const r = await api('POST', `/api/servers/${S.server.id}/queue-action`, { action: 'cancel_bounce', target: x.id }); m.cmdres = r.output; }
+            catch (e) { m.cmdres = 'Cancel failed: ' + e.message; }
+            monLoadStatus();
+          } }, 'CANCEL') : null)))))) : null,
     h('div', { class: 'grid', style: 'grid-template-columns:1fr 1fr' },
       h('div', {}, h('div', { class: 'small', style: 'font-weight:700;margin-bottom:4px' }, 'Server status (pmta show status):'),
         h('pre', { class: 'pconsole' }, mon ? mon.status : (m.loading ? 'Loading…' : ''))),
@@ -787,21 +799,52 @@ $mail->Subject = 'Hello';
 $mail->Body    = 'Sent through KumoMTA';
 $mail->send();`;
 
+  const saved = (u) => u.orig_username && u.orig_username === u.username && !u.password;
   const rows = c.smtp_users.map((u, i) => {
-    const pwIn = h('input', { type: 'text', value: u.password || '', disabled: !isAdmin(),
-      placeholder: u.has_password ? '(unchanged)' : 'required', oninput: (e) => { u.password = e.target.value; markDirty(); } });
+    let pwCell;
+    if (u.password || !u.has_password) {
+      // new / changed password (not saved yet): visible and editable
+      const pwIn = h('input', { type: 'text', value: u.password || '', disabled: !isAdmin(), placeholder: 'required',
+        oninput: (e) => { u.password = e.target.value; markDirty(); } });
+      pwCell = h('div', { class: 'row', style: 'flex-wrap:nowrap;gap:4px' }, pwIn,
+        isAdmin() ? h('button', { class: 'sm', title: 'Generate a strong password', onclick: () => { u.password = genPassword(); markDirty(); renderTab(); } }, 'Generate') : null);
+    } else if (u.pw_stored) {
+      const shown = (S.pwCache || {})[u.username];
+      pwCell = h('div', { class: 'row', style: 'flex-wrap:nowrap;gap:4px' },
+        h('span', { class: 'mono', style: 'min-width:150px' }, shown || '••••••••••••'),
+        isAdmin() ? h('button', { class: 'sm', title: shown ? 'Hide' : 'Show password', onclick: async () => {
+          if (shown) { delete S.pwCache[u.username]; renderTab(); return; }
+          await revealPassword(u.username); renderTab();
+        } }, shown ? 'Hide' : '👁 Show') : null,
+        isAdmin() ? h('button', { class: 'sm', title: 'Copy password', onclick: async () => {
+          const pw = await revealPassword(u.username); if (pw) navigator.clipboard.writeText(pw).then(() => toast('Password copied'));
+        } }, 'Copy') : null);
+    } else {
+      pwCell = h('div', { class: 'row', style: 'flex-wrap:nowrap;gap:4px' },
+        h('span', { class: 'muted small', title: 'Created before passwords were stored - only a hash exists' }, 'not viewable'),
+        isAdmin() ? h('button', { class: 'sm', onclick: () => resetUser(u.username) }, 'Reset to view') : null);
+    }
+    const needSave = (fn) => () => { if (!saved(u) || S.dirty) { toast('Save config first (and Deploy), then test.', true); return; } fn(); };
     return h('tr', {},
       h('td', {}, chk(u, 'enabled')),
       h('td', {}, inp(u, 'username', { ph: 'client-a' })),
-      h('td', {}, h('div', { class: 'row', style: 'flex-wrap:nowrap;gap:4px' }, pwIn,
-        isAdmin() ? h('button', { class: 'sm', title: 'Generate a strong password', onclick: () => { u.password = genPassword(); markDirty(); renderTab(); } }, 'Generate') : null)),
-      h('td', {}, sel(u, 'pool', poolOpts)),
+      h('td', {}, pwCell),
+      h('td', {}, sel(u, 'pool', poolOpts), h('div', { class: 'small muted mono' }, poolIps(u.pool))),
       h('td', { style: 'text-align:center' }, chk(u, 'allow_override')),
       h('td', {}, inp(u, 'note', { ph: 'customer / app' })),
-      h('td', { style: 'width:40px' }, isAdmin() ? h('button', { class: 'sm danger', onclick: () => { c.smtp_users.splice(i, 1); markDirty(); renderTab(); } }, '✕') : null));
+      h('td', { style: 'white-space:nowrap' }, isAdmin() ? [
+        h('button', { class: 'sm', style: 'background:#6e9f54;color:#fff;border-color:#5c8745', onclick: needSave(() => testUserDialog(u)) }, 'Test'), ' ',
+        h('button', { class: 'sm', onclick: needSave(() => credentialsDialog(u)) }, 'Credentials'), ' ',
+        saved(u) ? h('button', { class: 'sm', onclick: () => resetUser(u.username) }, 'Reset') : null, ' ',
+        h('button', { class: 'sm danger', onclick: () => { c.smtp_users.splice(i, 1); markDirty(); renderTab(); } }, '✕'),
+      ] : null));
   });
+  const notViewable = c.smtp_users.filter((u) => u.has_password && !u.pw_stored && !u.password).length;
 
   return h('div', {},
+    S.deployNeeded ? h('div', { class: 'cmdres', style: 'display:flex;align-items:center;gap:10px' },
+      h('span', { style: 'flex:1' }, h('strong', {}, 'Deploy needed: '), 'passwords were changed in the portal. KumoMTA keeps using the old ones until you deploy.'),
+      h('button', { class: 'pbtn orange', onclick: deployNow }, 'Deploy now')) : null,
     h('div', { class: 'card' },
       h('div', { class: 'row', style: 'margin-bottom:6px' }, h('h2', { style: 'margin:0;flex:1' }, 'SMTP authentication'),
         sa.enabled ? h('span', { class: 'badge ok' }, 'enabled') : h('span', { class: 'badge' }, 'disabled')),
@@ -825,18 +868,19 @@ $mail->send();`;
       h('div', { class: 'row', style: 'margin-bottom:10px' }, h('h2', { style: 'margin:0;flex:1' }, `SMTP users (${c.smtp_users.length})`),
         isAdmin() ? h('button', { class: 'primary', disabled: !c.sources.length, title: 'Creates a pool and a locked login for each sending IP', onclick: perIpWizard }, '⚡ One user per IP') : null,
         isAdmin() && c.smtp_users.some((u) => u.password) ? h('button', { onclick: () => exportCreds(c.smtp_users.filter((u) => u.password)) }, 'Export new passwords (CSV / MySQL)') : null,
+        isAdmin() && notViewable ? h('button', { onclick: resetAllMissing }, `Reset ${notViewable} hidden password${notViewable === 1 ? '' : 's'}`) : null,
         isAdmin() ? h('button', { disabled: !c.pools.length, onclick: () => {
           c.smtp_users.push({ username: '', password: genPassword(), pool: c.default_pool || c.pools[0].name, allow_override: true, enabled: true, note: '' });
           markDirty(); renderTab();
         } }, '+ Add user') : null),
       !c.pools.length ? h('p', { class: 'errors' }, 'Create an IP pool first (Pools & Tenants tab).') : null,
-      h('p', { class: 'help' }, ['Passwords are stored as salted SHA-256 hashes and cannot be shown again: copy a new password before you save. ',
+      h('p', { class: 'help' }, ['Like an ESP dashboard: use 👁 Show / Copy or Credentials to see a user’s login at any time, and Test to log in, send a test mail and see whether Gmail / Yahoo accepted it. KumoMTA itself only receives salted hashes; the portal keeps an encrypted copy so you can view it. ',
         'With “Header override” ticked, a user can send a single message through another pool by adding ', h('code', {}, `${c.tenant_header || 'X-Tenant'}: <tenant or pool name>`), '; otherwise the user is locked to its pool.']),
       c.smtp_users.length ? h('div', { class: 'tw' }, h('table', {},
-        h('thead', {}, h('tr', {}, ['On', 'Username', 'Password', 'Sends through pool', 'Header override', 'Note', ''].map((x) => h('th', {}, x)))),
+        h('thead', {}, h('tr', {}, ['On', 'Username', 'Password', 'Sends through pool / IP', 'Header override', 'Note', 'Actions'].map((x) => h('th', {}, x)))),
         h('tbody', {}, rows))) : h('div', { class: 'empty' }, 'No SMTP users yet.')),
     isAdmin() ? h('div', { class: 'card' }, h('h2', {}, 'Test a login'),
-      h('p', { class: 'help' }, 'Runs on the server: connects to the AUTH port, does STARTTLS + AUTH PLAIN, and optionally sends a message. Deploy first so the server knows the user. The password is not stored in the job history.'),
+      h('p', { class: 'help' }, 'Tip: the green Test button on each user does this with the stored password and also shows the delivery result. Here you can test any username/password by hand. The password is not stored in the job history.'),
       h('div', { class: 'form' },
         field('Username', h('input', { value: test.username, oninput: (e) => { test.username = e.target.value; } })),
         field('Password', h('input', { type: 'password', oninput: (e) => { test.password = e.target.value; } })),
@@ -859,6 +903,140 @@ $mail->send();`;
       h('pre', { class: 'code' }, php)));
 }
 
+
+
+// ESP-style credentials: reveal, reset, deploy, test with delivery status ----
+async function revealPassword(username) {
+  S.pwCache = S.pwCache || {};
+  if (S.pwCache[username]) return S.pwCache[username];
+  try {
+    const r = await api('GET', `/api/servers/${S.server.id}/smtp-users/${encodeURIComponent(username)}/password`);
+    S.pwCache[username] = r.password;
+    return r.password;
+  } catch (e) { toast(e.message, true); return null; }
+}
+async function afterPasswordChange(list) {
+  setCfg(await api('GET', `/api/servers/${S.server.id}/config`));
+  S.pwCache = S.pwCache || {};
+  list.forEach((x) => { S.pwCache[x.username] = x.password; });
+  S.deployNeeded = true;
+  renderTab();
+}
+async function resetUser(username) {
+  if (S.dirty) { toast('Save your other changes first.', true); return; }
+  if (!confirm(`Create a new password for ${username}? The old one stops working after you deploy.`)) return;
+  try {
+    const r = await api('POST', `/api/servers/${S.server.id}/smtp-users/${encodeURIComponent(username)}/reset`, {});
+    await afterPasswordChange([r]);
+    toast(`New password for ${username} is shown in the table. Click Deploy now.`);
+  } catch (e) { toast(e.message, true); }
+}
+async function resetAllMissing() {
+  if (S.dirty) { toast('Save your other changes first.', true); return; }
+  if (!confirm('Create new passwords for every user whose password is not viewable? Their old passwords stop working after you deploy.')) return;
+  try {
+    const r = await api('POST', `/api/servers/${S.server.id}/smtp-users/reset-all`, { only_missing: true });
+    await afterPasswordChange(r.users);
+    toast(`${r.users.length} new password(s) created - they are shown in the table. Click Deploy now.`);
+  } catch (e) { toast(e.message, true); }
+}
+async function deployNow() {
+  if (S.dirty) { toast('Save config first.', true); return; }
+  try {
+    const r = await api('POST', `/api/servers/${S.server.id}/deploy`, { validate: true, restart: true, note: 'SMTP passwords changed' });
+    openJob(r.job_id, (j) => { if (j.status === 'success') { S.deployNeeded = false; S.preview = null; toast('Deployed. Now use Test on a user.'); renderTab(); } });
+  } catch (e) { toast(e.message, true); }
+}
+function smtpConn() {
+  const c = S.cfg;
+  const listen = c.smtp_auth.listen[0] || '0.0.0.0:587';
+  const port = listen.split(':').pop();
+  return { host: c.hostname || S.server.host || 'your-server', port };
+}
+async function credentialsDialog(u) {
+  const pw = u.pw_stored ? await revealPassword(u.username) : null;
+  const { host, port } = smtpConn();
+  const selfSigned = !S.cfg.smtp_auth.tls_certificate;
+  const rows = [['SMTP host', host], ['Port', port], ['Encryption', 'STARTTLS'], ['Auth type', 'PLAIN'],
+    ['Username', u.username], ['Password', pw || '(not viewable - click Reset)'], ['Sends from IP', poolIps(u.pool) || u.pool]];
+  const all = rows.map(([k, v]) => `${k}: ${v}`).join('\n');
+  const php = `$mail->isSMTP();
+$mail->Host       = '${host}';
+$mail->Port       = ${port};
+$mail->SMTPSecure = PHPMailer\\PHPMailer\\PHPMailer::ENCRYPTION_STARTTLS;
+$mail->SMTPAuth   = true;
+$mail->AuthType   = 'PLAIN';
+$mail->Username   = '${u.username}';
+$mail->Password   = '${pw || 'PASSWORD'}';${selfSigned ? `
+$mail->SMTPOptions = ['ssl' => ['verify_peer' => false, 'verify_peer_name' => false, 'allow_self_signed' => true]];` : ''}`;
+  const env = `SMTP_HOST=${host}\nSMTP_PORT=${port}\nSMTP_ENCRYPTION=tls\nSMTP_AUTH=PLAIN\nSMTP_USERNAME=${u.username}\nSMTP_PASSWORD=${pw || 'PASSWORD'}`;
+  const copyBtn = (text, label) => h('button', { class: 'sm', onclick: () => navigator.clipboard.writeText(text).then(() => toast(`${label} copied`)) }, 'Copy');
+  modal(`SMTP credentials - ${u.username}`, h('div', {},
+    h('table', {}, h('tbody', {}, rows.map(([k, v]) => h('tr', {}, h('td', { style: 'width:150px;font-weight:600' }, k), h('td', { class: 'mono' }, v), h('td', { style: 'width:60px' }, copyBtn(String(v), k)))))),
+    h('div', { class: 'row', style: 'margin:12px 0 6px' }, h('strong', {}, 'PHPMailer'), copyBtn(php, 'PHPMailer code')), h('pre', { class: 'code' }, php),
+    h('div', { class: 'row', style: 'margin:12px 0 6px' }, h('strong', {}, '.env'), copyBtn(env, '.env')), h('pre', { class: 'code' }, env),
+    selfSigned ? h('p', { class: 'help', style: 'margin-top:8px' }, 'The server uses a self-signed certificate, so apps must allow it (see SMTPOptions) - or get a free certificate above.') : null),
+  [h('button', { onclick: () => navigator.clipboard.writeText(all).then(() => toast('All details copied')) }, 'Copy all')]);
+}
+function testUserDialog(u) {
+  let lastTo = '';
+  try { lastTo = localStorage.getItem('kp_test_to') || ''; } catch (e) { /* storage blocked */ }
+  const dom = (S.cfg.dkim[0] && S.cfg.dkim[0].domain) || S.cfg.hostname || 'example.com';
+  const t = { to: lastTo, from: `test@${dom}`, send: true };
+  const dlg = modal(`Test ${u.username} (sends from ${poolIps(u.pool) || u.pool})`, h('div', {},
+    h('p', { class: 'help' }, 'Logs in with this user exactly like your app would (STARTTLS + AUTH PLAIN on the SMTP AUTH port), sends a test message with a Message-ID, then watches the delivery log and shows what Gmail / Yahoo answered.'),
+    h('div', { class: 'form' },
+      field('Send to (your inbox)', h('input', { value: t.to, placeholder: 'you@gmail.com', oninput: (e) => { t.to = e.target.value.trim(); } })),
+      field('From', h('input', { value: t.from, oninput: (e) => { t.from = e.target.value.trim(); } })))),
+  [h('button', { onclick: () => { t.send = false; go(); } }, 'Test login only'),
+    h('button', { class: 'primary', onclick: () => { t.send = true; go(); } }, 'Login + send test mail')]);
+  async function go() {
+    if (t.send && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(t.to)) { toast('Enter the address to send to', true); return; }
+    try { localStorage.setItem('kp_test_to', t.to); } catch (e) { /* storage blocked */ }
+    dlg.close();
+    let baseline = '';
+    if (t.send) {
+      try {
+        const qs = new URLSearchParams({ date: today(), find: t.to, limit: 5 });
+        const d0 = await api('GET', `/api/servers/${S.server.id}/maillog?${qs}`);
+        baseline = d0.rows.length ? d0.rows[0].ts : '';
+      } catch (e) { /* log not readable yet - fine */ }
+    }
+    let r;
+    try {
+      r = await api('POST', `/api/servers/${S.server.id}/smtp-test`, { username: u.username, from: t.send ? t.from : '', to: t.send ? t.to : '' });
+    } catch (e) { toast(e.message, true); return; }
+    const jd = openJob(r.job_id, (j) => {
+      if (j.status !== 'success' || !t.send) return;
+      const box = h('div', { class: 'cmdres', style: 'margin-top:12px' }, '⏳ Message accepted by KumoMTA - waiting for the delivery result from the recipient server…');
+      jd.querySelector('.modal').append(box);
+      watchDelivery(t.to, baseline, box, 0);
+    });
+  }
+}
+async function watchDelivery(to, baseline, box, n) {
+  if (!document.body.contains(box)) return;
+  try {
+    const qs = new URLSearchParams({ date: today(), find: to, limit: 20 });
+    const d = await api('GET', `/api/servers/${S.server.id}/maillog?${qs}`);
+    const fresh = d.rows.filter((x) => x.ts > baseline && x.action !== 'received');
+    const final = fresh.find((x) => x.action === 'relayed' || x.action === 'failed');
+    const last = final || fresh[0];
+    if (last) {
+      const ok = last.action === 'relayed', fail = last.action === 'failed';
+      box.style.background = ok ? '#dcfce7' : fail ? '#fee2e2' : '#fff3cd';
+      box.replaceChildren(h('strong', {}, ok ? '✔ DELIVERED' : fail ? '✖ NOT DELIVERED' : '⏳ DEFERRED (KumoMTA will retry)'),
+        ` from ${last.ip || last.source} at ${last.ts}\n`, h('span', { class: 'mono small' }, last.report),
+        ok ? h('div', { class: 'small', style: 'margin-top:4px' }, 'The recipient server accepted it. If it is not in the inbox, check Spam / Promotions.') : null);
+      if (final) return;
+    }
+  } catch (e) { /* keep waiting */ }
+  if (n >= 30) {
+    box.replaceChildren('No delivery result yet after 2 minutes. Check Monitor > Dashboard for this recipient (it may still be queued).');
+    return;
+  }
+  setTimeout(() => watchDelivery(to, baseline, box, n + 1), 4000);
+}
 
 // Per-IP users: one single-IP pool + one locked SMTP login per sending IP
 function poolIps(poolName) {
@@ -958,7 +1136,7 @@ $mail->SMTPOptions = ['ssl' => ['verify_peer' => false, 'verify_peer_name' => fa
   };
   redraw();
   const dlg = modal(`SMTP credentials (${users.length})`, h('div', {},
-    h('div', { class: 'errors' }, 'Copy or download these passwords NOW. After you save, only hashes are kept and the passwords cannot be shown again.'),
+    h('div', { class: 'cmdres' }, 'Save, then Deploy so KumoMTA accepts these logins. You can view them again any time with 👁 Show or Credentials in the SMTP Users table.'),
     h('div', { class: 'form', style: 'margin-bottom:10px' },
       field('SMTP host your app connects to', h('input', { value: o.host, oninput: (e) => { o.host = e.target.value.trim(); redraw(); } })),
       field('MySQL table name', h('input', { value: o.table, oninput: (e) => { o.table = e.target.value.trim() || 'smtp_servers'; redraw(); } }))),
@@ -969,7 +1147,7 @@ $mail->SMTPOptions = ['ssl' => ['verify_peer' => false, 'verify_peer_name' => fa
     h('pre', { class: 'code' }, php),
     h('p', { class: 'help', style: 'margin-top:10px' }, 'After saving: open Deploy and push the config, then use “Test a login” for one of the users.')),
   [h('button', { onclick: download }, 'Download CSV'),
-    S.dirty ? h('button', { class: 'primary', onclick: async () => { await saveConfig(); dlg.close(); } }, 'I copied them - Save config') : null]);
+    S.dirty ? h('button', { class: 'primary', onclick: async () => { await saveConfig(); dlg.close(); } }, 'Save config') : null]);
 }
 
 // ----------------------------------------------------------------- DKIM tab

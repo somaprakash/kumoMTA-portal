@@ -2,6 +2,7 @@
 /* KumoPortal single-page UI - no build step, no external dependencies. */
 
 const $app = document.getElementById('app');
+const UI_VERSION = '1.2.1';
 let ME = null;
 const S = { server: null, cfg: null, saved: '', dirty: false, errors: '', ptr: {}, preview: null, showDiff: true, history: [] };
 
@@ -91,7 +92,16 @@ window.addEventListener('hashchange', route);
 window.addEventListener('beforeunload', (e) => { if (S.dirty) { e.preventDefault(); e.returnValue = ''; } });
 
 async function route() {
-  if (!ME) { try { ME = (await api('GET', '/api/me')).user; } catch (e) { ME = null; } }
+  if (!ME) {
+    try {
+      const me = await api('GET', '/api/me');
+      ME = me.user;
+      if (me.version !== UI_VERSION && !document.getElementById('stale')) {
+        document.body.prepend(h('div', { id: 'stale', class: 'errors', style: 'margin:0;border-radius:0;text-align:center' },
+          `The portal service is running version ${me.version} but this page is ${UI_VERSION}. Run "systemctl restart kumoportal" on the server, then press Ctrl+Shift+R.`));
+      }
+    } catch (e) { ME = null; }
+  }
   if (!ME) return renderLogin();
   const p = (location.hash || '#/servers').slice(2).split('/');
   if (S.server && (p[0] !== 'server' || +p[1] !== S.server.id)) {
@@ -1061,16 +1071,14 @@ const SHAPE_FIELDS = [
 function tabShaping() {
   const c = S.cfg;
   const srcOpts = [['', 'all IPs'], ...c.sources.map((s) => [s.name, s.name])];
-  const presets = { 'gmail.com': { connection_limit: 5, max_deliveries_per_connection: 50 }, 'yahoo.com': { connection_limit: 5, max_deliveries_per_connection: 20 }, 'outlook.com': { connection_limit: 5, max_deliveries_per_connection: 100 } };
+
   return h('div', {},
     h('div', { class: 'card' },
       h('div', { class: 'row' }, h('h2', { style: 'margin:0;flex:1' }, 'Traffic shaping rules'),
         isAdmin() ? [
           h('button', { onclick: () => { c.shaping.push({ domain: '', source: '', settings: {} }); markDirty(); renderTab(); } }, '+ Add rule'),
-          h('select', { onchange: (e) => { const d = e.target.value; if (!d) return; c.shaping.push({ domain: d, source: '', settings: { ...presets[d] } }); markDirty(); renderTab(); } },
-            h('option', { value: '' }, '+ add preset…'), Object.keys(presets).map((d) => h('option', { value: d }, d))),
         ] : null),
-      h('p', { class: 'help', style: 'margin-top:8px' }, 'Like PowerMTA <domain> blocks. “default” applies to every destination; a domain rule overrides it; choose a source IP to set per-IP limits for that domain (great for warm-up: e.g. 500/h on a new IP for gmail.com). These are written to shaping.toml on top of KumoMTA’s built-in community shaping rules. Rates: 100/s, 2000/h, 50000/d.')),
+      h('p', { class: 'help', style: 'margin-top:8px' }, 'Like PowerMTA <domain> blocks. “default” applies to every destination; a domain rule overrides it; choose a source IP to set per-IP limits for that domain (great for warm-up: e.g. 500/h on a new IP for gmail.com). These are written to shaping.toml on top of KumoMTA’s built-in community rules, which already handle Gmail, Yahoo, Outlook and other big providers - only add a rule for those if you need a stricter limit (validation will show a harmless “also matched by provider” warning). Rates: 100/s, 2000/h, 50000/d.')),
     c.shaping.map((r, i) => h('div', { class: 'card' },
       h('div', { class: 'row', style: 'margin-bottom:10px' },
         h('strong', {}, 'Destination'), inp(r, 'domain', { ph: 'gmail.com or default' }),

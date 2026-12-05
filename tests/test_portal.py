@@ -126,7 +126,8 @@ class SmtpUserTests(unittest.TestCase):
         lua = g.render_init_lua(c)
         self.assertIn("smtp_server_auth_plain", lua)
         self.assertIn('listen = "0.0.0.0:587"', lua)
-        self.assertIn("relay_hosts = {  }", lua)
+        self.assertNotIn("{  }", lua)  # empty tables become maps in KumoMTA and fail validation
+        self.assertIn('relay_hosts = { "0.0.0.0/32" }', lua)
         self.assertNotIn("Secret12345", lua)
         q = tomllib.loads(g.render_queues(c))
         self.assertEqual(q["tenant"]["__pool__main"]["egress_pool"], "main")
@@ -207,6 +208,36 @@ class V12Tests(unittest.TestCase):
         from kumoportal.app import spf_covers
         r = spf_covers("v=spf1 ip4:203.0.113.0/24 include:x ~all", ["203.0.113.9", "198.51.100.1"])
         self.assertEqual(r, {"203.0.113.9": True, "198.51.100.1": False})
+
+
+class NoEmptyLuaListTests(unittest.TestCase):
+    def test_no_empty_tables_anywhere(self):
+        c = g.normalize({"relay_hosts": [], "http_trusted_hosts": [],
+                         "sources": [{"name": "a", "source_address": "203.0.113.1"}],
+                         "pools": [{"name": "p", "members": [{"source": "a"}]}],
+                         "smtp_auth": {"enabled": True, "listen": ["203.0.113.12:587"]},
+                         "smtp_users": [{"username": "u1", "password": "Secret12345", "pool": "p"}]})
+        lua = g.render_init_lua(c)
+        self.assertNotIn("{  }", lua)
+        self.assertIn('listen = "203.0.113.12:587"', lua)
+
+
+class ListenerConflictTests(unittest.TestCase):
+    def test_wildcard_plus_specific_same_port(self):
+        with self.assertRaises(g.ConfigError) as cm:
+            g.normalize({"smtp_listen": ["0.0.0.0:25", "203.0.113.12:25"]})
+        self.assertIn("already listens on ALL IPs", str(cm.exception))
+
+    def test_auth_listener_conflicts_with_relay_wildcard(self):
+        with self.assertRaises(g.ConfigError):
+            g.normalize({"smtp_listen": ["0.0.0.0:2525"], "smtp_auth": {"enabled": True, "listen": ["203.0.113.12:2525"]}})
+
+    def test_specific_ips_same_port_ok(self):
+        c = g.normalize({"smtp_listen": ["203.0.113.10:25", "203.0.113.12:25"]})
+        self.assertEqual(len(c["smtp_listen"]), 2)
+
+    def test_default_plus_587_ok(self):
+        g.normalize({"smtp_listen": ["0.0.0.0:25"], "smtp_auth": {"enabled": True, "listen": ["203.0.113.12:587"]}})
 
 
 if __name__ == "__main__":

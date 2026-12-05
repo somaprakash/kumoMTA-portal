@@ -54,6 +54,7 @@ DEFAULT_CONFIG = {
 }
 
 POOL_TENANT_PREFIX = "__pool__"
+NO_RELAY = "0.0.0.0/32"  # placeholder for "trust no client IP" (an empty list would be invalid Lua->JSON)
 
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 DOMAIN_RE = re.compile(r"^(?=.{1,253}$)([A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z0-9-]{2,63}$")
@@ -285,6 +286,26 @@ def normalize(cfg: dict) -> dict:
             err(f"{k} must be an absolute file path on the server")
     if bool(sa["tls_certificate"]) != bool(sa["tls_private_key"]):
         err("Set both the TLS certificate and private key paths, or neither")
+    # Listener conflicts: KumoMTA fails to START (not to validate) if two listeners share a port
+    # and one of them is a wildcard (0.0.0.0 / ::) or both are the same address.
+    all_listens = [("SMTP listen", a) for a in out["smtp_listen"]]
+    if sa["enabled"]:
+        all_listens += [("SMTP AUTH listen", a) for a in sa["listen"]]
+    by_port = {}
+    for label, a in all_listens:
+        host, _, port = a.rpartition(":")
+        by_port.setdefault(port, []).append((label, host.strip("[]"), a))
+    for port, items in by_port.items():
+        if len(items) < 2:
+            continue
+        hosts = [h for _, h, _ in items]
+        wild = [a for _, h, a in items if h in ("0.0.0.0", "::", "")]
+        if wild:
+            others = [a for _, h, a in items if a not in wild]
+            err(f"port {port}: {wild[0]} already listens on ALL IPs, so {', '.join(others) or wild[1]} cannot also use port {port}. "
+                f"Keep only {wild[0]}, or replace it with the specific IPs you want.")
+        elif len(set(hosts)) != len(hosts):
+            err(f"port {port}: the same address is listed twice ({', '.join(a for _, _, a in items)})")
     unames = set()
     for u in out["smtp_users"]:
         n = (u.get("username") or "").strip()
@@ -468,7 +489,9 @@ def _listener(addr, c, relay_hosts):
     lines = [f"  kumo.start_esmtp_listener {{", f"    listen = {lstr(addr)},"]
     if c["hostname"]:
         lines.append(f"    hostname = {lstr(c['hostname'])},")
-    lines.append(f"    relay_hosts = {llist(relay_hosts)},")
+    # An empty Lua table {} is read by KumoMTA as a map, not a list, and fails validation.
+    # "0.0.0.0/32" never matches a real client, so nobody is trusted and everyone must log in.
+    lines.append(f"    relay_hosts = {llist(relay_hosts or [NO_RELAY])},")
     if sa["tls_certificate"]:
         lines.append(f"    tls_certificate = {lstr(sa['tls_certificate'])},")
         lines.append(f"    tls_private_key = {lstr(sa['tls_private_key'])},")
@@ -576,7 +599,7 @@ kumo.on('init', function()
 
   kumo.start_http_listener {{
     listen = {lstr(c['http_listen'])},
-    trusted_hosts = {llist(c['http_trusted_hosts'])},
+    trusted_hosts = {llist(c['http_trusted_hosts'] or ['127.0.0.1'])},
   }}
 
 {listeners}{'  shaper.setup_publish()' + chr(10) if tsa else ''}end)

@@ -86,7 +86,38 @@ systemctl --no-pager status kumomta | head -15
 """
 
 
-def deploy(files: dict, validate=True, restart=True):
+def _preflight(listens, source_ips=None):
+    """Before touching anything: each listen IP must exist on this host and its port must be free
+    (or already held by kumod). Validation can't catch these - they only fail when kumod starts.
+    Every enabled sending IP must also exist on the host, otherwise mail through it never leaves."""
+    checks = []
+    for ip in source_ips or []:
+        checks.append(
+            f"ip -o addr show | awk '{{print $4}}' | cut -d/ -f1 | grep -qxF {q(ip)} || "
+            f"{{ echo \"ERROR: sending IP {ip} is not configured on this server - mail through it can never go out. "
+            f"Add it to the network config (netplan) or untick it in the IPs tab.\"; FAIL=1; }}")
+    for addr in listens or []:
+        host, _, port = addr.rpartition(":")
+        host = host.strip("[]")
+        if host not in ("", "0.0.0.0", "::"):
+            checks.append(
+                f"ip -o addr show | awk '{{print $4}}' | cut -d/ -f1 | grep -qxF {q(host)} || "
+                f"{{ echo \"ERROR: {addr}: IP {host} is not configured on this server (see: ip -o addr show).\"; FAIL=1; }}")
+        checks.append(
+            f"OWNER=$(ss -ltnpH \"( sport = :{int(port)} )\" 2>/dev/null | grep -v kumod | grep -oE 'users:\\(\\(\"[^\"]+' | head -1 | cut -d'\"' -f2); "
+            f"[ -n \"$OWNER\" ] && {{ echo \"ERROR: {addr}: port {int(port)} is already used by '$OWNER'. Stop it or choose another port.\"; FAIL=1; }}")
+    if not checks:
+        return ""
+    body = "\n".join(checks)
+    return f"""echo "==> Pre-flight: checking sending IPs and listen addresses"
+FAIL=0
+{body}
+if [ "$FAIL" = 1 ]; then echo "Nothing was changed - KumoMTA keeps running with the current policy."; exit 7; fi
+echo "==> Pre-flight OK"
+"""
+
+
+def deploy(files: dict, validate=True, restart=True, listens=None, source_ips=None):
     """Back up current policy, write files, validate (auto-rollback on failure), restart."""
     writes = []
     for path, content in files.items():
@@ -98,6 +129,7 @@ def deploy(files: dict, validate=True, restart=True):
     return PREAMBLE + f"""
 POLICY={POLICY_DIR}
 if [ ! -x {KUMOD} ]; then echo "ERROR: KumoMTA is not installed on this host. Run Install first."; exit 3; fi
+{_preflight(listens, source_ips)}
 STAMP=$(date +%Y%m%d-%H%M%S)
 BACKUP=/opt/kumomta/etc/policy-backups/$STAMP
 STAGE=$(mktemp -d)
@@ -124,13 +156,24 @@ if {"true" if validate else "false"}; then
 fi
 if {"true" if restart else "false"}; then
   echo "==> Restarting kumomta"
+  SINCE=$(date '+%Y-%m-%d %H:%M:%S')
+  systemctl reset-failed kumomta 2>/dev/null
   systemctl restart kumomta
-  sleep 2
+  sleep 3
   if ! systemctl is-active --quiet kumomta; then
-    echo "ERROR: kumomta failed to start with the new policy:"
-    journalctl -u kumomta -n 40 --no-pager
+    echo "ERROR: kumomta failed to start with the new policy. KumoMTA said:"
+    journalctl -u kumomta --since "$SINCE" --no-pager -o cat 2>/dev/null | grep -v 'fewer than 4 cores' | grep -iE 'error|fail|bind|address|denied|panic' | head -20
     restore
-    systemctl restart kumomta
+    echo "==> Starting kumomta again with the previous policy"
+    systemctl reset-failed kumomta 2>/dev/null
+    sleep 2
+    systemctl start kumomta
+    sleep 3
+    if systemctl is-active --quiet kumomta; then
+      echo "==> kumomta is running again with the previous policy (nothing changed)."
+    else
+      echo "ERROR: kumomta is still not running. Check: journalctl -u kumomta -n 80"
+    fi
     exit 5
   fi
   echo "==> kumomta is running"

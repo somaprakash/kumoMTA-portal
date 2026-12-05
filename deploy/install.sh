@@ -27,12 +27,18 @@ fi
 
 install -m 0644 "$SRC/deploy/kumoportal.service" /etc/systemd/system/kumoportal.service
 systemctl daemon-reload
-systemctl enable --now kumoportal
+systemctl enable kumoportal
+# Always restart so an already-running old version is replaced by the new code
+systemctl restart kumoportal
 sleep 2
+if ! systemctl is-active --quiet kumoportal; then
+  echo "ERROR: kumoportal failed to start:"; journalctl -u kumoportal -n 30 --no-pager; exit 1
+fi
+echo "==> Running version: $(grep -m1 '^VERSION' /opt/kumoportal/kumoportal/app.py | cut -d'"' -f2)"
 echo
 echo "==> KumoPortal is running: https://$(hostname -I | awk '{print $1}'):8090  (self-signed certificate)"
 if [ -f /var/lib/kumoportal/initial_admin_password.txt ]; then
-  echo "==> Login: admin / $(cat /var/lib/kumoportal/initial_admin_password.txt)"
+  echo "==> First-install login: admin / $(cat /var/lib/kumoportal/initial_admin_password.txt)  (if you changed it, use your own password)"
 fi
 echo "==> Portal SSH public key (add to authorized_keys on each KumoMTA server):"
 cat /var/lib/kumoportal/ssh/id_ed25519.pub 2>/dev/null || echo "   (see Portal settings in the UI)"

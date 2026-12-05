@@ -22,7 +22,7 @@ from .executor import Executor, JobManager
 from .store import Store, hash_password, verify_password
 
 STATIC_DIR = os.path.join(os.path.dirname(__file__), "static")
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
 HOST_RE = re.compile(r"^[A-Za-z0-9.:_-]{1,253}$")
 USER_RE = re.compile(r"^[a-z_][a-z0-9_.-]{0,31}$")
@@ -461,7 +461,11 @@ class Portal:
             except generator.ConfigError as e:
                 raise HttpError(400, "Saved config is invalid:\n" + str(e))
             files = generator.render_all(cfg)
-            return self._deploy_files(s, files, b, user, note=b.get("note", ""))
+            listens = list(cfg["smtp_listen"])
+            if cfg["smtp_auth"]["enabled"] and any(u["enabled"] for u in cfg["smtp_users"]) and not cfg.get("custom_init_lua", "").strip():
+                listens += cfg["smtp_auth"]["listen"]
+            source_ips = [x["source_address"] for x in cfg["sources"] if x.get("enabled")]
+            return self._deploy_files(s, files, b, user, note=b.get("note", ""), listens=listens, source_ips=source_ips)
 
         @r("GET", S + "/versions")
         def versions(req, user, sid):
@@ -603,8 +607,11 @@ class Portal:
             tenant = b.get("tenant", "")
             if tenant and not generator.NAME_RE.match(tenant):
                 raise HttpError(400, "Invalid tenant/pool name")
-            port = cfg["smtp_auth"]["listen"][0].rpartition(":")[2]
-            script = scripts.smtp_login_test("127.0.0.1", port, username, password, b.get("from", ""), to,
+            lhost, _, port = cfg["smtp_auth"]["listen"][0].rpartition(":")
+            lhost = lhost.strip("[]")
+            if lhost in ("", "0.0.0.0", "::"):  # listening on all addresses -> test via localhost
+                lhost = "127.0.0.1"
+            script = scripts.smtp_login_test(lhost, port, username, password, b.get("from", ""), to,
                                              tenant, cfg["tenant_header"] or "X-Tenant")
             jid = self.jobs.submit(s, "smtp-test", f"SMTP AUTH test as {username}", script, user["username"],
                                    timeout=60, stored_script="(redacted: contains SMTP password)")
@@ -701,11 +708,11 @@ class Portal:
             raise HttpError(400, f"Key file not found on portal host: {out['key_path']}")
         return out
 
-    def _deploy_files(self, s, files, opts, user, note=""):
+    def _deploy_files(self, s, files, opts, user, note="", listens=None, source_ips=None):
         vid = self.store.x("INSERT INTO versions(server_id,files,note,status,created,created_by) VALUES(?,?,?,?,?,?)",
                            (s["id"], json.dumps(files), note[:200], "pending", time.time(), user["username"]))
         script = scripts.deploy(files, validate=bool(opts.get("validate", True)),
-                                restart=bool(opts.get("restart", True)))
+                                restart=bool(opts.get("restart", True)), listens=listens, source_ips=source_ips)
 
         def done(code, output):
             ok = code == 0 and "DEPLOY_OK" in output

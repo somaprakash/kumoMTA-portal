@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.2.0
+- **Monitor tab (PowerMTA console style):** accounting log (date/time, IP, from, to, action, report) read from the
+  KumoMTA logs, date picker, Yahoo/Gmail/Outlook/Aol/Comcast filters, search, recipient masking, sortable columns;
+  PAUSE / RESUME / DELETE / ALL QUEUE DELETE / RESTART / SHOW TOP QUEUES buttons (kcli suspend/bounce + admin API);
+  server status, top queues and paused-queue list.
+- **Mails per IP** and per sending domain / recipient domain (delivered, deferred, failed, delivery rate).
+- **One SMTP user per IP:** creates a single-IP pool and a locked login for every IP; credentials export as
+  CSV, MySQL (CREATE TABLE + INSERT ... ON DUPLICATE KEY UPDATE) and a PHPMailer example that reads the table.
+- **Auto rDNS:** per-IP EHLO mode Auto/Manual; "Detect rDNS & save" stores PTR + FCrDNS and sets EHLO from PTR;
+  runs automatically after Discover / Bulk add; typing an EHLO switches that IP to Manual.
+- **Sending domains DNS check:** SPF (which IPs are listed), DKIM (published / matches key), DMARC.
+- **Proper test messages:** Message-ID, Date, MIME headers; choose the pool/IP to send the test from.
+- PowerMTA-style colours for the tab ribbon.
+
 ## 1.1.0
 - New **SMTP Users** tab (PowerMTA `<smtp-user>` equivalent): username/password login for apps like PHPMailer
   on port 587 (AUTH PLAIN over STARTTLS), each user mapped to an IP pool, optional `X-Tenant` header override.

@@ -171,20 +171,35 @@ echo "DKIM_PUB=$({extract})"
 """
 
 
-def test_send(http_listen, sender, recipient, tenant="", tenant_header="X-Tenant", subject="KumoPortal test"):
+def test_send(http_listen, sender, recipient, tenant="", tenant_header="X-Tenant", subject="KumoPortal test",
+              route_label=""):
+    """Inject a properly formed test message (Message-ID, Date, MIME headers) via the HTTP API."""
     import json
-    headers = f"From: {sender}\r\nTo: {recipient}\r\nSubject: {subject}\r\n"
+    import time
+    import uuid
+    from email.utils import formatdate
+    dom = sender.rsplit("@", 1)[-1]
+    msgid = f"<{uuid.uuid4().hex}.{int(time.time())}@{dom}>"
+    headers = (
+        f"From: {sender}\r\nTo: {recipient}\r\nSubject: {subject}\r\n"
+        f"Date: {formatdate(localtime=True)}\r\nMessage-ID: {msgid}\r\n"
+        "MIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: 7bit\r\n")
     if tenant:
         headers += f"{tenant_header}: {tenant}\r\n"
+    body = ("This is a test message sent from KumoPortal.\r\n\r\n"
+            f"Message-ID: {msgid}\r\nRoute: {route_label or 'default pool'}\r\n")
     payload = json.dumps({
         "envelope_sender": sender,
-        "content": headers + "\r\nThis is a test message sent from KumoPortal.\r\n",
+        "content": headers + "\r\n" + body,
         "recipients": [{"email": recipient}],
     })
     host = http_listen.replace("0.0.0.0", "127.0.0.1")
     return f"""set -u
+echo "==> Message-ID: {msgid}"
+echo "==> Route: {route_label or 'default pool'}"
 curl -sS -m 20 -H 'Content-Type: application/json' -X POST http://{host}/api/inject/v1 -d {q(payload)}
 echo
+echo "==> Accepted by KumoMTA. Check Monitor > Dashboard (search the recipient) for the delivery result."
 """
 
 
@@ -221,6 +236,7 @@ command -v python3 >/dev/null || {{ echo "python3 is needed on the server for th
 KP_ARGS={q(args)} python3 - <<'PY'
 import base64, json, os, smtplib, ssl, sys
 from email.message import EmailMessage
+from email.utils import formatdate, make_msgid
 a = json.loads(base64.b64decode(os.environ["KP_ARGS"]))
 ctx = ssl.create_default_context(); ctx.check_hostname = False; ctx.verify_mode = ssl.CERT_NONE
 try:
@@ -236,6 +252,9 @@ try:
     if a["to"]:
         m = EmailMessage()
         m["From"], m["To"], m["Subject"] = a["from"], a["to"], "KumoPortal SMTP AUTH test"
+        m["Date"] = formatdate(localtime=True)
+        m["Message-ID"] = make_msgid(domain=a["from"].rsplit("@", 1)[-1])
+        print("==> Message-ID:", m["Message-ID"])
         if a["tenant"]:
             m[a["tenant_header"]] = a["tenant"]
         m.set_content("Test message sent with SMTP AUTH through KumoMTA.")
@@ -279,3 +298,80 @@ echo "==> Installed {crt} (auto-renews via certbot timer)"
 echo "TLS_CERT={crt}"
 echo "TLS_KEY={key}"
 """
+
+
+def _remote_py(name):
+    import os
+    with open(os.path.join(os.path.dirname(__file__), "remote", name)) as f:
+        return f.read()
+
+
+def maillog(date, find="", provider=None, limit=500):
+    """Read KumoMTA delivery logs for one day on the server; prints one JSON document."""
+    import json
+    args = base64.b64encode(json.dumps({"date": date, "find": find, "provider": provider or [],
+                                        "limit": limit}).encode()).decode()
+    return f"""set -u
+command -v python3 >/dev/null || {{ echo '{{"error": "python3 is needed on the server"}}'; exit 0; }}
+KP_ARGS={q(args)} python3 - <<'PYEOF'
+{_remote_py("maillog.py")}
+PYEOF
+"""
+
+
+def monitor(cfg):
+    """PowerMTA 'show status' + 'show topq' equivalents."""
+    http = (cfg.get("http_listen") or "127.0.0.1:8000").replace("0.0.0.0", "127.0.0.1")
+    return f"""set -u
+echo "=====STATUS"
+echo "kumomta:   $(systemctl is-active kumomta 2>/dev/null)   since $(systemctl show kumomta -p ActiveEnterTimestamp --value 2>/dev/null)"
+echo "tsa:       $(systemctl is-active kumo-tsa-daemon 2>/dev/null)"
+echo "version:   $({KUMOD} --version 2>/dev/null | head -1)"
+echo "host:      $(hostname -f 2>/dev/null || hostname)"
+echo "load:      $(cut -d' ' -f1-3 /proc/loadavg)"
+echo "memory:    $(free -h 2>/dev/null | awk '/Mem:/{{print $3" used of "$2}}')"
+echo "spool:     $(du -sh /var/spool/kumomta 2>/dev/null | cut -f1)   disk free: $(df -h /var/spool/kumomta 2>/dev/null | awk 'NR==2{{print $4}}')"
+echo "=====TOPQ"
+{KCLI} --endpoint http://{http} queue-summary 2>&1 | head -200
+echo "=====SUSPENDED"
+curl -s -m 10 http://{http}/api/admin/suspend/v1 2>/dev/null || echo "[]"
+"""
+
+
+def queue_action(cfg, action, kind="domain", target=""):
+    """pause / resume / delete / delete_all / restart  (PowerMTA console buttons)."""
+    import json
+    http = (cfg.get("http_listen") or "127.0.0.1:8000").replace("0.0.0.0", "127.0.0.1")
+    kc = f"{KCLI} --endpoint http://{http}"
+    everything = target in ("", "*", "*/*", "all")
+    sel = "--everything" if everything else f"--{kind} {q(target)}"
+    if action == "pause":
+        return f'{kc} suspend {sel} --reason "paused from KumoPortal" --duration 24h && echo "PAUSED (24h or until Resume)"'
+    if action == "delete":
+        return (f'{kc} bounce {sel} --reason "deleted from KumoPortal" --duration 1m && '
+                'echo "Queued messages are being removed (logged as AdminBounce)."')
+    if action == "delete_all":
+        return (f'{kc} bounce --everything --reason "all queues deleted from KumoPortal" --duration 1m && '
+                'echo "ALL queued messages are being removed."')
+    if action == "restart":
+        return "systemctl restart kumomta && sleep 2 && systemctl is-active kumomta"
+    if action == "resume":
+        match = json.dumps({"everything": everything, "kind": kind, "target": target})
+        return f"""set -u
+KP_MATCH={q(match)} KP_URL=http://{http}/api/admin/suspend/v1 python3 - <<'PYEOF'
+import json, os, urllib.request
+m = json.loads(os.environ["KP_MATCH"]); url = os.environ["KP_URL"]
+items = json.load(urllib.request.urlopen(url, timeout=10))
+n = 0
+for it in items:
+    if not m["everything"] and str(it.get(m["kind"]) or "") != m["target"]:
+        continue
+    req = urllib.request.Request(url, data=json.dumps({{"id": it["id"]}}).encode(), method="DELETE",
+                                 headers={{"Content-Type": "application/json"}})
+    urllib.request.urlopen(req, timeout=10)
+    n += 1
+    print("resumed:", it.get("domain") or it.get("tenant") or it.get("campaign") or "everything", "(" + str(it.get("reason", "")) + ")")
+print(f"RESUMED {{n}} suspension(s)" if n else "Nothing was paused for that target.")
+PYEOF
+"""
+    raise ValueError("unknown action")

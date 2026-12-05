@@ -154,6 +154,13 @@ def normalize(cfg: dict) -> dict:
     for s in out["sources"]:
         s.setdefault("enabled", True)
         s.setdefault("note", "")
+        # EHLO mode: "auto" = follow the IP's PTR (rDNS) record, "manual" = typed by the user
+        s.setdefault("ehlo_mode", "manual" if s.get("ehlo_domain") else "auto")
+        if s["ehlo_mode"] not in ("auto", "manual"):
+            err(f"source '{s.get('name')}': EHLO mode must be auto or manual")
+        s["ptr"] = str(s.get("ptr") or "").rstrip(".")[:253]
+        s["fcrdns"] = bool(s.get("fcrdns"))
+        s["rdns_checked"] = float(s.get("rdns_checked") or 0)
         n = s.get("name", "")
         if not NAME_RE.match(n):
             err(f"source name '{n}' is invalid (letters, digits, . _ -)")
@@ -408,8 +415,8 @@ def render_queues(c):
         lines.append(f"[tenant.{tstr(t['name'])}]")
         lines.append(f"egress_pool = {tstr(t['pool'])}")
         lines.append("")
-    if c["smtp_users"]:
-        lines.append("# One internal tenant per pool, used to route SMTP AUTH users")
+    if c["pools"]:
+        lines.append("# One internal tenant per pool (routes SMTP AUTH users and per-IP tests)")
         for p in c["pools"]:
             lines.append(f"[tenant.{tstr(POOL_TENANT_PREFIX + p['name'])}]")
             lines.append(f"egress_pool = {tstr(p['name'])}")

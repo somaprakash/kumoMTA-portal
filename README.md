@@ -77,6 +77,34 @@ On the **SMTP Users** tab, apps such as PHPMailer log in with a username and pas
 * **TLS:** leave the certificate empty to use KumoMTA's automatic self-signed certificate. Apps must then allow self-signed certificates, and the PHPMailer snippet in the tab shows how. To get a trusted certificate, click **Get certificate**. This uses Let's Encrypt and needs the hostname's A record pointing at the server and port 80 open. Then deploy.
 * Use **Test a login** to check a user from the server itself. The password isn't saved in the job history.
 
+## Monitor (PowerMTA-style console)
+
+The **Monitor** tab works like the PowerMTA management console:
+
+* **Dashboard** is the accounting log for a chosen date, read from KumoMTA's logs in `/var/log/kumomta`. It shows the IP used, the sender, the recipient, the result (relayed / delayed / failed) and the remote server's reply. You can filter by provider, search, and mask recipients.
+* **Monitoring** shows server status, top queues (`kcli queue-summary`) and the list of paused queues.
+* **IP & Domain stats** shows how many mails each IP delivered, deferred and failed that day, plus totals per sending domain and per recipient domain.
+* The ribbon buttons map to KumoMTA commands:
+
+  | Button | KumoMTA command |
+  |---|---|
+  | PAUSE | `kcli suspend` (24h) |
+  | RESUME | cancels the suspension through the admin API |
+  | DELETE | `kcli bounce` for a domain, tenant or campaign |
+  | ALL QUEUE DELETE | `kcli bounce --everything` |
+  | RESTART | restarts KumoMTA |
+  | SHOW TOP QUEUES | `kcli queue-summary` |
+
+The server needs `python3` and `zstd`. Both are present on standard installs.
+
+## One SMTP user per IP (sending from a MySQL credentials table)
+
+Go to **SMTP Users → ⚡ One user per IP**. For every IP, this creates a pool that contains only that IP, plus a login locked to it, e.g. `ip-203-0-113-10`. Then download the CSV, or copy the MySQL SQL (`smtp_servers` table) and the PHPMailer example. Your app chooses the outgoing IP by logging in with that IP's user. Copy the passwords before saving, because they can't be shown again. Then Deploy.
+
+## Automatic rDNS
+
+On the **IPs** tab, **Detect rDNS & save** looks up the PTR record for every IP and checks it is forward-confirmed (FCrDNS). For IPs in **Auto** mode, it sets the EHLO to the PTR name, then saves. This runs automatically for IPs added with Discover or Bulk add. Typing an EHLO yourself switches that IP to **Manual**.
+
 ## Roles, security and audit
 
 * There are two roles. **admin** can change anything and run commands. **viewer** is read-only, but can still run status and log commands.

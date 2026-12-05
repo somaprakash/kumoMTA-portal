@@ -14,17 +14,84 @@ import threading
 import time
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
+import urllib.request
 
 from . import generator, scripts
 from .executor import Executor, JobManager
 from .store import Store, hash_password, verify_password
 
 STATIC_DIR = os.path.join(os.path.dirname(__file__), "static")
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
 HOST_RE = re.compile(r"^[A-Za-z0-9.:_-]{1,253}$")
 USER_RE = re.compile(r"^[a-z_][a-z0-9_.-]{0,31}$")
+
+
+DOH_SERVERS = ["https://dns.google/resolve", "https://cloudflare-dns.com/dns-query"]
+PROVIDERS = {
+    "yahoo": ["yahoo.", "ymail.", "rocketmail."],
+    "gmail": ["gmail.com", "googlemail.com"],
+    "outlook": ["hotmail.", "outlook.", "live.", "msn."],
+    "aol": ["aol.com"],
+    "comcast": ["comcast.net"],
+}
+
+
+def doh_txt(name):
+    """TXT lookup via DNS-over-HTTPS (stdlib has no TXT resolver). Returns list of strings or None on error."""
+    for base in DOH_SERVERS:
+        try:
+            req = urllib.request.Request(f"{base}?name={quote(name)}&type=TXT",
+                                         headers={"Accept": "application/dns-json"})
+            with urllib.request.urlopen(req, timeout=8) as r:
+                data = json.loads(r.read())
+            out = []
+            for ans in data.get("Answer", []) or []:
+                if ans.get("type") == 16:
+                    # "\"part1\" \"part2\"" -> part1part2
+                    out.append("".join(re.findall(r'"((?:[^"\\]|\\.)*)"', ans.get("data", ""))) or ans.get("data", ""))
+            return out
+        except Exception:  # noqa: BLE001
+            continue
+    return None
+
+
+def rdns_lookup(ip, ehlo=""):
+    res = {"ptr": "", "fcrdns": False, "ehlo_resolves": False, "checked": time.time()}
+    try:
+        res["ptr"] = socket.gethostbyaddr(ip)[0].rstrip(".")
+    except OSError:
+        pass
+    try:
+        if res["ptr"]:
+            res["fcrdns"] = ip in {a[4][0] for a in socket.getaddrinfo(res["ptr"], None)}
+        if ehlo:
+            res["ehlo_resolves"] = ip in {a[4][0] for a in socket.getaddrinfo(ehlo, None)}
+    except OSError:
+        pass
+    return res
+
+
+def spf_covers(record, ips):
+    """Simple check: which IPs are listed by ip4:/ip6: mechanisms (includes are not expanded)."""
+    import ipaddress
+    nets = []
+    for tok in record.split():
+        tok = tok.lstrip("+")
+        if tok.startswith(("ip4:", "ip6:")):
+            try:
+                nets.append(ipaddress.ip_network(tok[4:], strict=False))
+            except ValueError:
+                pass
+    out = {}
+    for ip in ips:
+        try:
+            addr = ipaddress.ip_address(ip)
+            out[ip] = any(addr in n for n in nets if n.version == addr.version)
+        except ValueError:
+            out[ip] = False
+    return out
 
 
 class HttpError(Exception):
@@ -246,6 +313,105 @@ class Portal:
                 t.join(10)
             return results
 
+        @r("POST", S + "/rdns")
+        def rdns(req, user, sid):
+            """PTR + forward-confirmed rDNS for a list of IPs (looked up from the portal host)."""
+            self._server(sid)
+            items = req.json().get("items") or []
+            items = [i for i in items if generator.is_ip(str(i.get("ip", "")))][:512]
+            results = {}
+
+            def work(i):
+                results[i["ip"]] = rdns_lookup(i["ip"], i.get("ehlo") or "")
+
+            threads = [threading.Thread(target=work, args=(i,)) for i in items]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(15)
+            return results
+
+        @r("POST", S + "/dns-check")
+        def dns_check(req, user, sid):
+            """SPF / DKIM / DMARC check for a sending domain."""
+            s = self._server(sid)
+            dom = (req.json().get("domain") or "").strip().lower()
+            if not generator.DOMAIN_RE.match(dom):
+                raise HttpError(400, "Invalid domain")
+            cfg = s["config"]
+            ips = [x["source_address"] for x in cfg.get("sources", []) if x.get("enabled", True)]
+            out = {"domain": dom, "spf": {}, "dkim": {}, "dmarc": {}}
+            txt = doh_txt(dom)
+            if txt is None:
+                raise HttpError(502, "DNS lookup failed (portal host could not reach dns.google / cloudflare-dns.com)")
+            spf = [t for t in txt if t.lower().startswith("v=spf1")]
+            out["spf"] = {"record": spf[0] if spf else "", "ok": len(spf) == 1,
+                          "ips": spf_covers(spf[0], ips) if spf else {ip: False for ip in ips},
+                          "note": "multiple SPF records" if len(spf) > 1 else ""}
+            d = next((x for x in cfg.get("dkim", []) if x.get("domain") == dom), None)
+            if d:
+                name = f"{d['selector']}._domainkey.{dom}"
+                rec = " ".join(doh_txt(name) or [])
+                m = re.search(r"p=([A-Za-z0-9+/=]+)", rec.replace(" ", ""))
+                out["dkim"] = {"name": name, "record": rec[:120] + ("…" if len(rec) > 120 else ""),
+                               "published": bool(m),
+                               "matches": bool(m and d.get("public_key") and m.group(1) == d["public_key"])}
+            dm = [t for t in (doh_txt("_dmarc." + dom) or []) if t.upper().startswith("V=DMARC1")]
+            out["dmarc"] = {"record": dm[0] if dm else "", "ok": bool(dm)}
+            return out
+
+        @r("GET", S + "/maillog")
+        def maillog(req, user, sid):
+            s = self._server(sid)
+            date = req.query.get("date") or time.strftime("%Y-%m-%d")
+            if not re.match(r"^\d{4}-\d{2}-\d{2}$", date):
+                raise HttpError(400, "Invalid date")
+            find = (req.query.get("find") or "")[:100]
+            prov = PROVIDERS.get(req.query.get("provider") or "", [])
+            limit = max(10, min(int(req.query.get("limit") or 500), 5000))
+            code, out = Executor(s, self.data_dir).run(scripts.maillog(date, find, prov, limit), timeout=180)
+            line = (out.strip().splitlines() or [""])[-1]
+            try:
+                data = json.loads(line)
+            except ValueError:
+                raise HttpError(502, "Could not read logs on the server:\n" + out[-1500:])
+            if data.get("error"):
+                raise HttpError(502, data["error"])
+            ipmap = {x["name"]: x["source_address"] for x in s["config"].get("sources", [])}
+            for row in data["rows"]:
+                row["ip"] = ipmap.get(row["source"], row["source"])
+            data["ip_of"] = ipmap
+            return data
+
+        @r("GET", S + "/monitor")
+        def monitor(req, user, sid):
+            s = self._server(sid)
+            code, out = Executor(s, self.data_dir).run(scripts.monitor(s["config"]), timeout=60)
+            parts = dict(re.findall(r"=====(\w+)\n(.*?)(?=\n=====|\Z)", out, re.S))
+            try:
+                susp = json.loads(parts.get("SUSPENDED", "[]").strip() or "[]")
+            except ValueError:
+                susp = []
+            return {"status": parts.get("STATUS", out[-3000:]), "topq": parts.get("TOPQ", ""), "suspended": susp}
+
+        @r("POST", S + "/queue-action", role="admin")
+        def queue_action(req, user, sid):
+            s = self._server(sid)
+            b = req.json()
+            action, kind, target = b.get("action"), b.get("kind") or "domain", (b.get("target") or "").strip()
+            if action not in ("pause", "resume", "delete", "delete_all", "restart"):
+                raise HttpError(400, "Unknown action")
+            if kind not in ("domain", "tenant", "campaign"):
+                raise HttpError(400, "Target type must be domain, tenant or campaign")
+            if target not in ("", "*", "*/*", "all") and not re.match(r"^[A-Za-z0-9._@:-]{1,253}$", target):
+                raise HttpError(400, "Invalid queue target")
+            if action == "delete" and target in ("", "*", "*/*", "all"):
+                raise HttpError(400, "Enter a domain to delete, or use ALL QUEUE DELETE")
+            cmd = scripts.queue_action(s["config"], action, kind, target)
+            code, out = Executor(s, self.data_dir).run(cmd, timeout=60)
+            self.store.audit(user["username"], f"queue.{action}", {"server": s["name"], "kind": kind, "target": target})
+            return {"ok": code == 0, "output": out.strip()}
+
         # config --------------------------------------------------------
         @r("GET", S + "/config")
         def get_config(req, user, sid):
@@ -402,12 +568,21 @@ class Portal:
             b = req.json()
             if not EMAIL_RE.match(b.get("from", "")) or not EMAIL_RE.match(b.get("to", "")):
                 raise HttpError(400, "Enter valid from/to email addresses")
-            tenant = b.get("tenant", "")
+            tenant, pool = b.get("tenant", ""), b.get("pool", "")
             if tenant and not generator.NAME_RE.match(tenant):
                 raise HttpError(400, "Invalid tenant")
             cfg = dict(generator.DEFAULT_CONFIG)
             cfg.update(s["config"])
-            script = scripts.test_send(cfg["http_listen"], b["from"], b["to"], tenant, cfg["tenant_header"] or "X-Tenant")
+            label = f"tenant {tenant}" if tenant else ""
+            if pool:
+                p = next((x for x in cfg.get("pools", []) if x["name"] == pool), None)
+                if not p:
+                    raise HttpError(400, "Unknown pool")
+                tenant = generator.POOL_TENANT_PREFIX + pool
+                ips = {x["name"]: x["source_address"] for x in cfg.get("sources", [])}
+                label = f"pool {pool} ({', '.join(ips.get(m['source'], m['source']) for m in p['members'])})"
+            script = scripts.test_send(cfg["http_listen"], b["from"], b["to"], tenant, cfg["tenant_header"] or "X-Tenant",
+                                       route_label=label)
             jid = self.jobs.submit(s, "test", f"Test send to {b['to']}", script, user["username"], timeout=60)
             self.store.audit(user["username"], "test-send", {"server": s["name"], "to": b["to"]})
             return {"job_id": jid}

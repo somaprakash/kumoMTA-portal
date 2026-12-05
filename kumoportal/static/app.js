@@ -98,7 +98,7 @@ async function route() {
     if (S.dirty && !confirm('Discard unsaved changes for ' + S.server.name + '?')) {
       history.back(); return;
     }
-    S.server = null; S.cfg = null; S.dirty = false; S.preview = null; S.ptr = {}; savebar();
+    S.server = null; S.cfg = null; S.dirty = false; S.preview = null; S.ptr = {}; S.mon = null; savebar();
   }
   if (p[0] === 'server') return renderServer(+p[1], p[2] || 'overview');
   if (p[0] === 'jobs') return renderJobsPage();
@@ -110,7 +110,7 @@ function layout(active, ...content) {
   const nav = (href, label, key) => h('a', { href, class: active === key ? 'on' : '' }, label);
   $app.replaceChildren(h('div', { class: 'layout' },
     h('nav', { class: 'side' },
-      h('div', { class: 'brand' }, 'KumoPortal', h('small', {}, 'KumoMTA control panel')),
+      h('div', { class: 'brand' }, h('span', { class: 'red' }, 'kumo'), h('span', { class: 'wht' }, 'MTA'), h('small', {}, 'KumoPortal control panel')),
       nav('#/servers', 'Servers', 'servers'),
       nav('#/jobs', 'Job history', 'jobs'),
       nav('#/settings', 'Portal settings', 'settings'),
@@ -200,8 +200,8 @@ async function serverForm(existing) {
 
 // ------------------------------------------------------------ server pages
 const TABS = [
-  ['overview', 'Overview'], ['ips', 'IPs'], ['pools', 'Pools & Tenants'], ['smtpusers', 'SMTP Users'], ['dkim', 'DKIM'],
-  ['domains', 'Domains'], ['shaping', 'Traffic shaping'], ['settings', 'Listeners & settings'],
+  ['overview', 'Overview'], ['monitor', 'Monitor'], ['ips', 'IPs'], ['pools', 'Pools & Tenants'], ['smtpusers', 'SMTP Users'], ['dkim', 'Sending domains & DKIM'],
+  ['domains', 'Bounce domains'], ['shaping', 'Traffic shaping'], ['settings', 'Listeners & settings'],
   ['deploy', 'Deploy'], ['console', 'Console'], ['jobs', 'Jobs'],
 ];
 
@@ -231,7 +231,7 @@ async function renderServer(id, tab) {
 function renderTab() {
   const el = document.getElementById('tab');
   if (!el) return;
-  const fn = { overview: tabOverview, ips: tabIps, pools: tabPools, smtpusers: tabSmtpUsers, dkim: tabDkim, domains: tabDomains,
+  const fn = { overview: tabOverview, monitor: tabMonitor, ips: tabIps, pools: tabPools, smtpusers: tabSmtpUsers, dkim: tabDkim, domains: tabDomains,
     shaping: tabShaping, settings: tabSettings, deploy: tabDeploy, console: tabConsole, jobs: tabJobs }[S.tab];
   el.replaceChildren(S.errors ? h('div', { class: 'errors' }, 'Config has problems:\n' + S.errors) : '', fn ? fn() : '');
 }
@@ -315,7 +315,7 @@ function tabOverview() {
   const st = s.last_status ? JSON.parse(s.last_status) : null;
   const info = (st && st.info) || {};
   const ins = { enable_tsa: true, stop_postfix: true };
-  const ts = { from: '', to: '', tenant: '' };
+  const ts = { from: '', to: '', tenant: '', pool: '' };
   const c = S.cfg;
   return h('div', {},
     h('div', { class: 'grid' },
@@ -347,12 +347,14 @@ function tabOverview() {
           act(() => api('POST', `/api/servers/${s.id}/install`, ins)).then((r) => openJob(r.job_id, () => testConn()));
         } }, 'Install / upgrade')),
       h('div', { class: 'card' }, h('h2', {}, 'Send a test message'),
-        h('p', { class: 'help' }, 'Injects a message through the KumoMTA HTTP API on the server. Pick a tenant to send through its pool.'),
+        h('p', { class: 'help' }, 'Sends a properly formed test (Message-ID, Date, MIME headers) through the KumoMTA HTTP API. Pick a pool to test one specific IP; the result appears in Monitor.'),
         h('div', { class: 'form' },
           field('From', h('input', { placeholder: 'test@yourdomain.com', oninput: (e) => { ts.from = e.target.value; } })),
           field('To', h('input', { placeholder: 'you@gmail.com', oninput: (e) => { ts.to = e.target.value; } })),
-          field('Tenant (pool)', h('select', { onchange: (e) => { ts.tenant = e.target.value; } },
-            h('option', { value: '' }, '(default pool)'), c.tenants.map((t) => h('option', { value: t.name }, `${t.name} → ${t.pool}`))))),
+          field('Send from', h('select', { onchange: (e) => { const [k, v] = e.target.value.split(':'); ts.tenant = k === 't' ? v : ''; ts.pool = k === 'p' ? v : ''; } },
+            h('option', { value: '' }, '(default pool)'),
+            c.pools.map((p) => h('option', { value: 'p:' + p.name }, `pool ${p.name} - ${poolIps(p.name)}`)),
+            c.tenants.map((t) => h('option', { value: 't:' + t.name }, `tenant ${t.name} → ${t.pool}`))))),
         h('button', { style: 'margin-top:12px', onclick: () => act(() => api('POST', `/api/servers/${s.id}/test-send`, ts)).then((r) => openJob(r.job_id)) }, 'Send test'))) : null);
 }
 function chkLocal(o, k, label) {
@@ -361,6 +363,197 @@ function chkLocal(o, k, label) {
 async function runAction(name) {
   const r = await act(() => api('POST', `/api/servers/${S.server.id}/actions/${name}`, {}));
   openJob(r.job_id);
+}
+
+
+// ------------------------------------------------- Monitor (PowerMTA style)
+const today = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
+function maskEmail(e) {
+  const [u, d] = String(e || '').split('@');
+  if (!d) return e || '';
+  if (u.length <= 3) return `${u[0] || ''}**@${d}`;
+  return `${u.slice(0, 2)}${'*'.repeat(Math.max(2, u.length - 4))}${u.slice(-2)}@${d}`;
+}
+function monState() {
+  if (!S.mon) S.mon = { view: 'dashboard', date: today(), find: '', provider: '', kind: 'domain', target: '', mask: true,
+    showReceived: false, data: null, mon: null, loading: false, cmdres: '', sort: { col: 'ts', dir: -1 } };
+  return S.mon;
+}
+async function monLoadLog() {
+  const m = monState();
+  m.loading = true; renderTab();
+  try {
+    const qs = new URLSearchParams({ date: m.date, find: m.find, provider: m.provider, limit: 500 });
+    m.data = await api('GET', `/api/servers/${S.server.id}/maillog?${qs}`);
+  } catch (e) { toast(e.message, true); m.data = m.data || null; }
+  m.loading = false; renderTab();
+}
+async function monLoadStatus() {
+  const m = monState();
+  m.loading = true; renderTab();
+  try { m.mon = await api('GET', `/api/servers/${S.server.id}/monitor`); } catch (e) { toast(e.message, true); }
+  m.loading = false; renderTab();
+}
+async function monAction(action) {
+  const m = monState();
+  const tgt = m.target.trim();
+  const confirms = {
+    delete: `HEADS UP...! Delete (bounce) all queued mail for ${m.kind} "${tgt}"?`,
+    delete_all: 'HEADS UP...! Delete ALL queued mail on this server? This cannot be undone.',
+    restart: 'HEADS UP...! Restart KumoMTA?',
+    pause: `Pause sending for ${tgt && tgt !== '*' ? `${m.kind} "${tgt}"` : 'EVERYTHING'} (24h or until Resume)?`,
+  };
+  if (action === 'delete' && !tgt) { toast('Type a queue (domain) first, e.g. yahoo.com', true); return; }
+  if (confirms[action] && !confirm(confirms[action])) return;
+  try {
+    const r = await api('POST', `/api/servers/${S.server.id}/queue-action`, { action, kind: m.kind, target: tgt });
+    m.cmdres = `${action.toUpperCase().replace('_', ' ')} ${tgt || ''}\n${r.output}`;
+  } catch (e) { m.cmdres = `${action.toUpperCase()} failed: ${e.message}`; }
+  if (m.view === 'monitoring') monLoadStatus(); else renderTab();
+}
+
+function tabMonitor() {
+  const m = monState();
+  if (!m.data && !m.loading && m.view === 'dashboard') setTimeout(monLoadLog);
+  if (!m.mon && !m.loading && m.view === 'monitoring') setTimeout(monLoadStatus);
+  if (!m.data && !m.loading && m.view === 'stats') setTimeout(monLoadLog);
+  const setView = (v) => { m.view = v; renderTab(); };
+  const viewTab = (v, label) => h('a', { class: m.view === v ? 'on' : '', onclick: () => setView(v) }, label);
+  const admin = isAdmin();
+  const provs = [['', 'All'], ['yahoo', 'Yahoo'], ['gmail', 'Gmail'], ['outlook', 'Outlook'], ['aol', 'Aol'], ['comcast', 'Comcast']];
+
+  const ribbon = h('div', { class: 'pmc-ribbon' },
+    h('div', { class: 'views' }, viewTab('dashboard', 'Dashboard'), viewTab('monitoring', 'Monitoring'), viewTab('stats', 'IP & Domain stats')),
+    admin ? h('div', { class: 'acts' },
+      h('button', { class: 'pbtn green', title: 'kcli suspend', onclick: () => monAction('pause') }, '❚❚ PAUSE'),
+      h('button', { class: 'pbtn blue', title: 'cancel suspension', onclick: () => monAction('resume') }, '▶ RESUME'),
+      h('button', { class: 'pbtn red', title: 'kcli bounce', onclick: () => monAction('delete') }, '🗑 DELETE'),
+      h('button', { class: 'pbtn dark', onclick: () => monAction('delete_all') }, 'ALL QUEUE DELETE'),
+      h('button', { class: 'pbtn blue', onclick: () => monAction('restart') }, '⟳ RESTART'),
+      h('button', { class: 'pbtn orange', onclick: () => { m.view = 'monitoring'; monLoadStatus(); } }, 'SHOW TOP QUEUES')) : null);
+
+  const toolbar = h('div', { class: 'ppanel' },
+    h('div', { class: 'ph' }, h('span', {}, 'Target queue & filter settings'),
+      h('span', { class: 'badge' }, `Scope: ${m.date}${m.provider ? ` [${m.provider}]` : ''}${m.find ? ` “${m.find}”` : ''}`)),
+    h('div', { class: 'pb row', style: 'justify-content:space-between' },
+      h('div', { class: 'row' }, h('strong', { class: 'muted' }, 'Queue:'),
+        h('select', { onchange: (e) => { m.kind = e.target.value; } }, ['domain', 'tenant', 'campaign'].map((k) => h('option', { value: k, selected: m.kind === k }, k))),
+        h('input', { value: m.target, placeholder: 'e.g. yahoo.com  or  *  for all', style: 'width:210px', oninput: (e) => { m.target = e.target.value; } })),
+      h('div', { class: 'row' },
+        h('strong', { class: 'muted' }, 'Date:'),
+        h('input', { type: 'date', value: m.date, onchange: (e) => { m.date = e.target.value; } }),
+        h('input', { placeholder: 'search email / IP / text', value: m.find, style: 'width:190px',
+          oninput: (e) => { m.find = e.target.value; }, onkeydown: (e) => { if (e.key === 'Enter') monLoadLog(); } }),
+        h('button', { class: 'prov', onclick: () => (m.view === 'monitoring' ? monLoadStatus() : monLoadLog()) }, m.loading ? 'Loading…' : 'Load'),
+        h('strong', { class: 'muted', style: 'margin-left:8px' }, 'Filter:'),
+        provs.map(([k, label]) => h('button', { class: 'prov' + (m.provider === k ? ' on' : ''), onclick: () => { m.provider = k; monLoadLog(); } }, label)))));
+
+  let body;
+  if (m.view === 'monitoring') body = monMonitoringView(m);
+  else if (m.view === 'stats') body = monStatsView(m);
+  else body = monDashboardView(m);
+
+  return h('div', {}, ribbon, h('div', { class: 'pmc-body' },
+    m.cmdres ? h('div', { class: 'cmdres' }, h('strong', {}, 'Command result: '), h('button', { class: 'sm', style: 'float:right', onclick: () => { m.cmdres = ''; renderTab(); } }, '✕'), '\n' + m.cmdres) : null,
+    toolbar, body));
+}
+
+function monDashboardView(m) {
+  const d = m.data;
+  if (!d) return h('div', { class: 'ppanel' }, h('div', { class: 'pb empty' }, m.loading ? 'Reading logs on the server…' : 'No data yet - click Load.'));
+  const t = d.totals || {};
+  const sent = (t.relayed || 0) + (t.failed || 0);
+  let rows = d.rows.filter((r) => m.showReceived || r.action !== 'received');
+  const { col, dir } = m.sort;
+  rows = rows.slice().sort((a, b) => (String(a[col]) > String(b[col]) ? dir : String(a[col]) < String(b[col]) ? -dir : 0));
+  const sortBy = (c) => () => { m.sort = { col: c, dir: m.sort.col === c ? -m.sort.dir : -1 }; renderTab(); };
+  const th = (c, label, w) => h('th', { style: w ? `width:${w}` : '', onclick: sortBy(c) }, label + (m.sort.col === c ? (m.sort.dir < 0 ? ' ▾' : ' ▴') : ''));
+  return h('div', {},
+    h('div', { class: 'stats' },
+      h('div', { class: 'stat' }, h('span', {}, 'Received'), h('b', {}, t.received || 0)),
+      h('div', { class: 'stat' }, h('span', {}, 'Delivered'), h('b', { class: 'st-relayed' }, t.relayed || 0)),
+      h('div', { class: 'stat' }, h('span', {}, 'Deferred (retrying)'), h('b', { class: 'st-delayed' }, t.delayed || 0)),
+      h('div', { class: 'stat' }, h('span', {}, 'Failed / bounced'), h('b', { class: 'st-failed' }, t.failed || 0)),
+      h('div', { class: 'stat' }, h('span', {}, 'Delivery rate'), h('b', {}, sent ? Math.round((100 * (t.relayed || 0)) / sent) + '%' : '—'))),
+    h('div', { class: 'ppanel' },
+      h('div', { class: 'ph' }, h('span', {}, `Accounting log - ${rows.length} newest records`),
+        h('span', { class: 'row', style: 'gap:12px;font-weight:400' },
+          h('label', { class: 'chk' }, h('input', { type: 'checkbox', checked: m.mask, onchange: (e) => { m.mask = e.target.checked; renderTab(); } }), 'mask recipient'),
+          h('label', { class: 'chk' }, h('input', { type: 'checkbox', checked: m.showReceived, onchange: (e) => { m.showReceived = e.target.checked; renderTab(); } }), 'show received'),
+          h('span', { class: 'muted small' }, `${d.files} log files, ${d.scanned} records scanned`))),
+      rows.length ? h('div', { class: 'acct-wrap' }, h('table', { class: 'acct' },
+        h('thead', {}, h('tr', {}, th('ts', 'DATE / TIME', '13%'), th('ip', 'IP', '11%'), th('from', 'FROM EMAIL', '19%'), th('to', 'TO EMAIL', '19%'), th('action', 'ACTION', '8%'), th('report', 'REPORT'))),
+        h('tbody', {}, rows.map((r) => h('tr', { title: `id ${r.id}  pool ${r.pool}  site ${r.site}` },
+          h('td', { style: 'text-align:center;white-space:nowrap' }, h('strong', {}, r.ts.slice(0, 10)), ' ', r.ts.slice(11)),
+          h('td', { class: 'mono', style: 'text-align:center' }, r.ip || '—'),
+          h('td', {}, r.from), h('td', {}, m.mask ? maskEmail(r.to) : r.to),
+          h('td', { style: 'text-align:center' }, h('span', { class: 'st-' + r.action }, r.action)),
+          h('td', { class: 'small' }, r.report))))))
+        : h('div', { class: 'pb empty' }, 'No records for this date / filter.')));
+}
+
+function monMonitoringView(m) {
+  const mon = m.mon;
+  const susp = (mon && mon.suspended) || [];
+  return h('div', {},
+    h('div', { class: 'grid', style: 'grid-template-columns:1fr 1fr' },
+      h('div', {}, h('div', { class: 'small', style: 'font-weight:700;margin-bottom:4px' }, 'Server status (pmta show status):'),
+        h('pre', { class: 'pconsole' }, mon ? mon.status : (m.loading ? 'Loading…' : ''))),
+      h('div', {}, h('div', { class: 'small', style: 'font-weight:700;margin-bottom:4px' }, 'Top queues - kcli queue-summary (pmta show topq):'),
+        h('pre', { class: 'pconsole' }, mon ? (mon.topq || '(empty)') : (m.loading ? 'Loading…' : '')))),
+    h('div', { class: 'ppanel', style: 'margin-top:14px' },
+      h('div', { class: 'ph' }, h('span', {}, `Paused queues (${susp.length})`), h('button', { class: 'prov', onclick: monLoadStatus }, 'Refresh')),
+      susp.length ? h('table', { class: 'acct' }, h('thead', {}, h('tr', {}, ['Domain', 'Tenant', 'Campaign', 'Reason', 'Expires', ''].map((x) => h('th', {}, x)))),
+        h('tbody', {}, susp.map((x) => h('tr', {},
+          h('td', {}, x.domain || '*'), h('td', {}, x.tenant || '*'), h('td', {}, x.campaign || '*'), h('td', {}, x.reason || ''),
+          h('td', { class: 'small' }, x.expires || x.duration || ''),
+          h('td', {}, isAdmin() ? h('button', { class: 'pbtn blue', onclick: () => {
+            m.kind = x.domain ? 'domain' : x.tenant ? 'tenant' : 'campaign';
+            m.target = x.domain || x.tenant || x.campaign || '*';
+            monAction('resume');
+          } }, 'RESUME') : null)))))
+        : h('div', { class: 'pb muted' }, 'Nothing is paused.')));
+}
+
+function monStatsView(m) {
+  const d = m.data;
+  if (!d) return h('div', { class: 'ppanel' }, h('div', { class: 'pb empty' }, m.loading ? 'Reading logs on the server…' : 'Click Load.'));
+  const srcByName = Object.fromEntries(S.cfg.sources.map((x) => [x.name, x]));
+  const bar = (c) => {
+    const tot = (c.relayed || 0) + (c.delayed || 0) + (c.failed || 0) || 1;
+    return h('div', { class: 'bar', title: `${c.relayed || 0} delivered / ${c.delayed || 0} deferred / ${c.failed || 0} failed` },
+      h('i', { class: 'g', style: `width:${(100 * (c.relayed || 0)) / tot}%` }), h('i', { class: 'o', style: `width:${(100 * (c.delayed || 0)) / tot}%` }),
+      h('i', { class: 'r', style: `width:${(100 * (c.failed || 0)) / tot}%` }));
+  };
+  const rate = (c) => { const s = (c.relayed || 0) + (c.failed || 0); return s ? Math.round((100 * (c.relayed || 0)) / s) + '%' : '—'; };
+  const ipRows = [...new Set([...S.cfg.sources.map((x) => x.name), ...Object.keys(d.by_source)])].map((name) => {
+    const c = d.by_source[name] || {};
+    const src = srcByName[name];
+    return h('tr', {},
+      h('td', { class: 'mono' }, src ? src.source_address : name), h('td', {}, src ? src.name : '(not in portal)'),
+      h('td', { class: 'small' }, src ? src.ehlo_domain || '—' : ''),
+      h('td', {}, src ? (src.ptr ? h('span', { class: 'badge ' + (src.fcrdns ? 'ok' : 'bad') }, src.fcrdns ? 'rDNS ok' : 'rDNS fail') : h('span', { class: 'badge' }, 'unchecked')) : ''),
+      h('td', { class: 'st-relayed', style: 'text-align:right' }, c.relayed || 0), h('td', { class: 'st-delayed', style: 'text-align:right' }, c.delayed || 0),
+      h('td', { class: 'st-failed', style: 'text-align:right' }, c.failed || 0),
+      h('td', { style: 'text-align:right' }, (c.relayed || 0) + (c.delayed || 0) + (c.failed || 0)),
+      h('td', {}, bar(c)), h('td', { style: 'text-align:right' }, rate(c)));
+  });
+  const domTable = (obj, label, withRecv) => {
+    const ents = Object.entries(obj).sort((a, b) => Object.values(b[1]).reduce((x, y) => x + y, 0) - Object.values(a[1]).reduce((x, y) => x + y, 0));
+    return h('div', { class: 'ppanel' }, h('div', { class: 'ph' }, h('span', {}, label)),
+      ents.length ? h('table', { class: 'acct' }, h('thead', {}, h('tr', {}, ['Domain', withRecv ? 'Received' : null, 'Delivered', 'Deferred', 'Failed', '', 'Rate'].filter((x) => x !== null).map((x) => h('th', {}, x)))),
+        h('tbody', {}, ents.map(([dom, c]) => h('tr', {}, h('td', {}, dom || '(none)'), withRecv ? h('td', { style: 'text-align:right' }, c.received || 0) : null,
+          h('td', { class: 'st-relayed', style: 'text-align:right' }, c.relayed || 0), h('td', { class: 'st-delayed', style: 'text-align:right' }, c.delayed || 0),
+          h('td', { class: 'st-failed', style: 'text-align:right' }, c.failed || 0), h('td', {}, bar(c)), h('td', { style: 'text-align:right' }, rate(c))))))
+        : h('div', { class: 'pb muted' }, 'No mail for this date.'));
+  };
+  return h('div', {},
+    h('div', { class: 'ppanel' }, h('div', { class: 'ph' }, h('span', {}, `Mails per IP - ${d.date}`), h('span', { class: 'muted small', style: 'font-weight:400' }, 'counts for the whole day (filters do not apply)')),
+      h('div', { class: 'tw' }, h('table', { class: 'acct' }, h('thead', {}, h('tr', {}, ['IP', 'Name', 'EHLO', 'rDNS', 'Delivered', 'Deferred', 'Failed', 'Total', '', 'Rate'].map((x) => h('th', {}, x)))),
+        h('tbody', {}, ipRows)))),
+    h('div', { class: 'grid', style: 'grid-template-columns:1fr 1fr' },
+      domTable(d.by_sender_domain || {}, 'Your sending domains (From)', true),
+      domTable(d.by_rcpt_domain || {}, 'Top recipient domains', false)));
 }
 
 // ------------------------------------------------------------------ IPs tab
@@ -375,21 +568,28 @@ function renameSource(oldName, newName) {
 function tabIps() {
   const c = S.cfg;
   const rows = c.sources.map((src, i) => {
-    const pr = S.ptr[src.name];
     const nameIn = inp(src, 'name', { onchange: (e) => { renameSource(e.target.dataset.old, e.target.value); e.target.dataset.old = e.target.value; } });
     nameIn.dataset.old = src.name;
+    const modeSel = h('select', { disabled: !isAdmin(), title: 'Auto = EHLO follows the IP’s rDNS (PTR) record',
+      onchange: (e) => { src.ehlo_mode = e.target.value; if (src.ehlo_mode === 'auto' && src.ptr && src.fcrdns) { src.ehlo_domain = src.ptr; ehloIn.value = src.ptr; } markDirty(); } },
+      h('option', { value: 'auto', selected: src.ehlo_mode !== 'manual' }, 'Auto (rDNS)'), h('option', { value: 'manual', selected: src.ehlo_mode === 'manual' }, 'Manual'));
+    const ehloIn = h('input', { value: src.ehlo_domain || '', placeholder: 'mta1.example.com', disabled: !isAdmin(),
+      oninput: (e) => { src.ehlo_domain = e.target.value; if (src.ehlo_mode !== 'manual') { src.ehlo_mode = 'manual'; modeSel.value = 'manual'; } markDirty(); } });
+    const rd = src.rdns_checked ? [
+      h('div', { class: 'mono' }, src.ptr || 'no PTR record'),
+      h('span', { class: 'badge ' + (src.fcrdns ? 'ok' : 'bad') }, src.fcrdns ? 'FCrDNS ok' : 'FCrDNS fail'), ' ',
+      src.ehlo_domain && src.ptr && src.ehlo_domain !== src.ptr ? h('span', { class: 'badge warn', title: 'EHLO differs from PTR' }, 'EHLO≠PTR') : null,
+      h('div', { class: 'small muted' }, 'checked ' + fmt(src.rdns_checked)),
+    ] : h('span', { class: 'muted' }, 'not checked');
     return h('tr', {},
       h('td', {}, chk(src, 'enabled')),
       h('td', {}, nameIn),
       h('td', {}, inp(src, 'source_address', { ph: '203.0.113.10' })),
-      h('td', {}, inp(src, 'ehlo_domain', { ph: 'mta1.example.com' })),
+      h('td', { style: 'min-width:140px' }, modeSel),
+      h('td', {}, ehloIn),
+      h('td', { class: 'small' }, rd),
       h('td', {}, inp(src, 'note', { ph: 'warming, client…' })),
       h('td', { class: 'small' }, poolsUsing(src.name).join(', ') || h('span', { class: 'muted' }, 'none')),
-      h('td', { class: 'small' }, pr ? [
-        h('div', { class: 'mono' }, pr.ptr || 'no PTR'),
-        h('span', { class: 'badge ' + (pr.fcrdns ? 'ok' : 'bad') }, pr.fcrdns ? 'FCrDNS ok' : 'FCrDNS fail'), ' ',
-        src.ehlo_domain ? h('span', { class: 'badge ' + (pr.ehlo_resolves ? 'ok' : 'warn') }, pr.ehlo_resolves ? 'EHLO→IP' : 'EHLO≠IP') : null,
-      ] : h('span', { class: 'muted' }, '—')),
       h('td', {}, isAdmin() ? h('button', { class: 'sm danger', onclick: () => {
         const used = poolsUsing(src.name);
         if (used.length && !confirm(`${src.name} is used by pools: ${used.join(', ')}. Remove it everywhere?`)) return;
@@ -399,33 +599,56 @@ function tabIps() {
         markDirty(); renderTab();
       } }, '✕') : null));
   });
+  const okCount = c.sources.filter((x) => x.fcrdns).length;
   return h('div', { class: 'card' },
     h('div', { class: 'row', style: 'margin-bottom:10px' }, h('h2', { style: 'margin:0;flex:1' }, `Sending IPs (${c.sources.length})`),
+      c.sources.length ? h('span', { class: 'badge ' + (okCount === c.sources.length ? 'ok' : 'warn') }, `rDNS ok ${okCount}/${c.sources.length}`) : null,
       isAdmin() ? [
-        h('button', { onclick: () => { c.sources.push({ name: '', source_address: '', ehlo_domain: c.hostname || '', enabled: true, note: '' }); markDirty(); renderTab(); } }, '+ Add IP'),
+        h('button', { onclick: () => { c.sources.push({ name: '', source_address: '', ehlo_domain: '', ehlo_mode: 'auto', enabled: true, note: '' }); markDirty(); renderTab(); } }, '+ Add IP'),
         h('button', { onclick: discoverIps }, 'Discover IPs on server'),
         h('button', { onclick: bulkAdd }, 'Bulk add'),
-      ] : null,
-      h('button', { onclick: checkPtr }, 'Check rDNS')),
-    h('p', { class: 'help' }, 'Each IP becomes a KumoMTA egress source (like a PowerMTA virtual-mta with smtp-source-host). The EHLO domain should match the IP’s PTR record. Disabled IPs are kept here but left out of the deployed config. Run “Check rDNS” after saving.'),
+        h('button', { class: 'primary', onclick: () => detectRdns() }, 'Detect rDNS & save'),
+      ] : null),
+    h('p', { class: 'help' }, 'Each IP is a KumoMTA egress source (PowerMTA virtual-mta). EHLO “Auto” takes the hostname from the IP’s PTR (rDNS) record when forward-confirmed (FCrDNS); typing in the EHLO box switches that IP to “Manual”. New IPs from Discover / Bulk add are checked and saved automatically.'),
     c.sources.length ? h('div', { class: 'tw' }, h('table', {},
-      h('thead', {}, h('tr', {}, ['On', 'Name', 'IP address', 'EHLO / HELO domain', 'Note', 'Pools', 'rDNS', ''].map((x) => h('th', {}, x)))),
-      h('tbody', {}, rows))) : h('div', { class: 'empty' }, 'No sending IPs yet. Use “Discover IPs on server” to import the addresses bound to the host.'));
+      h('thead', {}, h('tr', {}, ['On', 'Name', 'IP address', 'EHLO mode', 'EHLO / HELO domain', 'rDNS (PTR)', 'Note', 'Pools', ''].map((x) => h('th', {}, x)))),
+      h('tbody', {}, rows))) : h('div', { class: 'empty' }, 'No sending IPs yet. Use “Discover IPs on server” to import every address bound to the host.'));
+}
+
+async function detectRdns(onlyIps) {
+  const list = S.cfg.sources.filter((x) => x.source_address && (!onlyIps || onlyIps.includes(x.source_address)));
+  if (!list.length) return;
+  toast(`Checking rDNS for ${list.length} IP${list.length === 1 ? '' : 's'}…`);
+  let res;
+  try { res = await api('POST', `/api/servers/${S.server.id}/rdns`, { items: list.map((x) => ({ ip: x.source_address, ehlo: x.ehlo_domain })) }); }
+  catch (e) { toast(e.message, true); return; }
+  let ok = 0, changed = 0;
+  for (const src of list) {
+    const r = res[src.source_address];
+    if (!r) continue;
+    src.ptr = r.ptr; src.fcrdns = r.fcrdns; src.rdns_checked = r.checked;
+    if (r.fcrdns) ok++;
+    if (src.ehlo_mode !== 'manual' && r.ptr && r.fcrdns && src.ehlo_domain !== r.ptr) { src.ehlo_domain = r.ptr; changed++; }
+    if (src.ehlo_mode !== 'manual' && !src.ehlo_domain && S.cfg.hostname) src.ehlo_domain = S.cfg.hostname;
+  }
+  markDirty();
+  toast(`rDNS: ${ok}/${list.length} forward-confirmed, ${changed} EHLO updated. Saving…`);
+  if (isAdmin()) await saveConfig(); else renderTab();
 }
 
 function addSources(list) {
   const have = new Set(S.cfg.sources.map((s) => s.source_address));
   const names = new Set(S.cfg.sources.map((s) => s.name));
-  let n = 0;
+  const added = [];
   for (const x of list) {
     if (!x.ip || have.has(x.ip)) continue;
     let name = x.name || ipName(x.ip);
     while (names.has(name)) name += '-1';
-    S.cfg.sources.push({ name, source_address: x.ip, ehlo_domain: x.ehlo || S.cfg.hostname || '', enabled: true, note: '' });
-    have.add(x.ip); names.add(name); n++;
+    S.cfg.sources.push({ name, source_address: x.ip, ehlo_domain: x.ehlo || '', ehlo_mode: x.ehlo ? 'manual' : 'auto', enabled: true, note: '' });
+    have.add(x.ip); names.add(name); added.push(x.ip);
   }
-  if (n) { markDirty(); renderTab(); }
-  toast(`Added ${n} IP${n === 1 ? '' : 's'}`);
+  toast(`Added ${added.length} IP${added.length === 1 ? '' : 's'}`);
+  if (added.length) { markDirty(); renderTab(); detectRdns(added); }
 }
 
 async function discoverIps() {
@@ -433,10 +656,10 @@ async function discoverIps() {
   const r = await act(() => api('GET', `/api/servers/${S.server.id}/ips`));
   const have = new Set(S.cfg.sources.map((s) => s.source_address));
   const picks = new Set(r.ips.filter((x) => !have.has(x.address)).map((x) => x.address));
-  const ehlo = { v: S.cfg.hostname || '' };
+  const ehlo = { v: '' };
   const dlg = modal('IPs bound on ' + S.server.name, h('div', {},
     h('p', { class: 'help' }, 'Select addresses to add as sending IPs.'),
-    field('EHLO domain for the new IPs (edit per-IP afterwards)', h('input', { value: ehlo.v, oninput: (e) => { ehlo.v = e.target.value; } })),
+    field('EHLO domain for the new IPs', h('input', { value: ehlo.v, placeholder: 'leave empty = Auto from each IP’s rDNS (recommended)', oninput: (e) => { ehlo.v = e.target.value; } })),
     h('table', { style: 'margin-top:10px' }, h('thead', {}, h('tr', {}, ['', 'Interface', 'Address', 'Status'].map((x) => h('th', {}, x)))),
       h('tbody', {}, r.ips.map((x) => h('tr', {},
         h('td', {}, h('input', { type: 'checkbox', checked: picks.has(x.address), disabled: have.has(x.address),
@@ -449,18 +672,13 @@ async function discoverIps() {
 function bulkAdd() {
   const ta = h('textarea', { rows: 10, placeholder: '203.0.113.10 mta1.example.com\n203.0.113.11 mta2.example.com  ip-warm-2\n203.0.113.12' });
   const dlg = modal('Bulk add IPs', h('div', {},
-    h('p', { class: 'help' }, 'One IP per line: IP [ehlo-domain] [name]. Missing EHLO uses the server hostname; missing name is generated from the IP.'), ta),
+    h('p', { class: 'help' }, 'One IP per line: IP [ehlo-domain] [name]. Without an EHLO domain the IP is set to Auto and takes its rDNS (PTR) name. Missing name is generated from the IP.'), ta),
     h('button', { class: 'primary', onclick: () => {
       addSources(ta.value.split('\n').map((l) => l.trim().split(/[\s,;]+/)).filter((p) => p[0]).map((p) => ({ ip: p[0], ehlo: p[1], name: p[2] })));
       dlg.close();
     } }, 'Add'));
 }
 
-async function checkPtr() {
-  if (S.dirty) toast('Checking saved IPs - save first to include new ones.');
-  S.ptr = await act(() => api('POST', `/api/servers/${S.server.id}/ptr`, {}));
-  renderTab();
-}
 
 // ---------------------------------------------------------------- Pools tab
 function renamePool(oldName, newName) {
@@ -566,7 +784,7 @@ $mail->send();`;
       h('td', {}, chk(u, 'enabled')),
       h('td', {}, inp(u, 'username', { ph: 'client-a' })),
       h('td', {}, h('div', { class: 'row', style: 'flex-wrap:nowrap;gap:4px' }, pwIn,
-        isAdmin() ? h('button', { class: 'sm', title: 'Generate a strong password', onclick: () => { u.password = genPassword(); pwIn.value = u.password; markDirty(); } }, 'Generate') : null)),
+        isAdmin() ? h('button', { class: 'sm', title: 'Generate a strong password', onclick: () => { u.password = genPassword(); markDirty(); renderTab(); } }, 'Generate') : null)),
       h('td', {}, sel(u, 'pool', poolOpts)),
       h('td', { style: 'text-align:center' }, chk(u, 'allow_override')),
       h('td', {}, inp(u, 'note', { ph: 'customer / app' })),
@@ -595,6 +813,8 @@ $mail->send();`;
         } }, `Get certificate for ${c.hostname || 'hostname'}`)) : null),
     h('div', { class: 'card' },
       h('div', { class: 'row', style: 'margin-bottom:10px' }, h('h2', { style: 'margin:0;flex:1' }, `SMTP users (${c.smtp_users.length})`),
+        isAdmin() ? h('button', { class: 'primary', disabled: !c.sources.length, title: 'Creates a pool and a locked login for each sending IP', onclick: perIpWizard }, '⚡ One user per IP') : null,
+        isAdmin() && c.smtp_users.some((u) => u.password) ? h('button', { onclick: () => exportCreds(c.smtp_users.filter((u) => u.password)) }, 'Export new passwords (CSV / MySQL)') : null,
         isAdmin() ? h('button', { disabled: !c.pools.length, onclick: () => {
           c.smtp_users.push({ username: '', password: genPassword(), pool: c.default_pool || c.pools[0].name, allow_override: true, enabled: true, note: '' });
           markDirty(); renderTab();
@@ -629,6 +849,119 @@ $mail->send();`;
       h('pre', { class: 'code' }, php)));
 }
 
+
+// Per-IP users: one single-IP pool + one locked SMTP login per sending IP
+function poolIps(poolName) {
+  const p = S.cfg.pools.find((x) => x.name === poolName);
+  if (!p) return '';
+  const addr = Object.fromEntries(S.cfg.sources.map((x) => [x.name, x.source_address]));
+  return p.members.map((m) => addr[m.source] || m.source).join(' ');
+}
+function perIpWizard() {
+  const c = S.cfg;
+  const o = { prefix: 'ip', lock: true };
+  const ips = c.sources.filter((x) => x.enabled && x.source_address);
+  const dlg = modal('Create one SMTP user per IP', h('div', {},
+    h('p', { class: 'help' }, `For each of the ${ips.length} enabled IPs this creates a pool containing only that IP and an SMTP login that sends through it. Your app (e.g. PHPMailer with credentials from MySQL) then picks the IP simply by logging in with that IP's user. IPs that already have such a user are skipped.`),
+    h('div', { class: 'form' },
+      field('Username prefix', h('input', { value: o.prefix, oninput: (e) => { o.prefix = e.target.value.trim(); } }), 'user = prefix-203-0-113-10')),
+    h('p', {}, chkLocal(o, 'lock', 'Lock each user to its IP (ignore the X-Tenant header) - recommended'))),
+  h('button', { class: 'primary', onclick: () => {
+    if (!/^[A-Za-z0-9._-]{0,40}$/.test(o.prefix)) { toast('Prefix: letters, digits, . _ -', true); return; }
+    const created = [];
+    let skipped = 0;
+    const poolNames = new Set(c.pools.map((p) => p.name));
+    const userNames = new Set(c.smtp_users.map((u) => u.username));
+    for (const src of ips) {
+      let pool = c.pools.find((p) => p.members.length === 1 && p.members[0].source === src.name);
+      if (!pool) {
+        let name = `pool-${src.name}`;
+        while (poolNames.has(name)) name += '-1';
+        pool = { name, members: [{ source: src.name, weight: 1 }] };
+        c.pools.push(pool); poolNames.add(name);
+      }
+      if (c.smtp_users.some((u) => u.pool === pool.name)) { skipped++; continue; }
+      let uname = `${o.prefix ? o.prefix + '-' : ''}${src.source_address.replace(/[.:]+/g, '-')}`;
+      while (userNames.has(uname)) uname += '-1';
+      userNames.add(uname);
+      const u = { username: uname, password: genPassword(), pool: pool.name, allow_override: !o.lock, enabled: true, note: `IP ${src.source_address}` };
+      c.smtp_users.push(u); created.push(u);
+    }
+    if (!c.smtp_auth.enabled) c.smtp_auth.enabled = true;
+    dlg.close();
+    markDirty(); renderTab();
+    toast(`Created ${created.length} user(s)${skipped ? `, skipped ${skipped} IP(s) that already have one` : ''}.`);
+    if (created.length) exportCreds(created);
+  } }, 'Create users'));
+}
+
+function sqlStr(v) { return "'" + String(v).replace(/\\/g, '\\\\').replace(/'/g, "\\'") + "'"; }
+function exportCreds(users) {
+  const c = S.cfg;
+  const port = (c.smtp_auth.listen[0] || '0.0.0.0:587').split(':').pop();
+  const o = { host: c.hostname || S.server.host || '', table: 'smtp_servers' };
+  const rows = () => users.map((u) => ({ host: o.host, port, user: u.username, pass: u.password, ip: poolIps(u.pool), pool: u.pool }));
+  const csv = () => ['smtp_host,smtp_port,smtp_user,smtp_pass,smtp_secure,auth_type,source_ip,pool',
+    ...rows().map((r) => [r.host, r.port, r.user, r.pass, 'tls', 'PLAIN', r.ip, r.pool].join(','))].join('\n');
+  const sql = () => {
+    const t = '`' + o.table.replace(/[^A-Za-z0-9_]/g, '') + '`';
+    return `CREATE TABLE IF NOT EXISTS ${t} (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  smtp_host VARCHAR(255) NOT NULL,
+  smtp_port INT NOT NULL DEFAULT 587,
+  smtp_user VARCHAR(128) NOT NULL UNIQUE,
+  smtp_pass VARCHAR(255) NOT NULL,
+  smtp_secure VARCHAR(10) NOT NULL DEFAULT 'tls',
+  auth_type VARCHAR(10) NOT NULL DEFAULT 'PLAIN',
+  source_ip VARCHAR(45) NOT NULL,
+  pool VARCHAR(64) NOT NULL,
+  active TINYINT(1) NOT NULL DEFAULT 1
+);
+
+INSERT INTO ${t} (smtp_host, smtp_port, smtp_user, smtp_pass, smtp_secure, auth_type, source_ip, pool) VALUES
+${rows().map((r) => `  (${sqlStr(r.host)}, ${r.port}, ${sqlStr(r.user)}, ${sqlStr(r.pass)}, 'tls', 'PLAIN', ${sqlStr(r.ip)}, ${sqlStr(r.pool)})`).join(',\n')}
+ON DUPLICATE KEY UPDATE smtp_pass = VALUES(smtp_pass), smtp_host = VALUES(smtp_host), source_ip = VALUES(source_ip), pool = VALUES(pool);`;
+  };
+  const php = `// Pick one active IP account from MySQL and send through it
+$row = $pdo->query("SELECT * FROM ${o.table} WHERE active = 1 ORDER BY RAND() LIMIT 1")->fetch();
+$mail = new PHPMailer\\PHPMailer\\PHPMailer(true);
+$mail->isSMTP();
+$mail->Host       = $row['smtp_host'];
+$mail->Port       = (int)$row['smtp_port'];
+$mail->SMTPSecure = PHPMailer\\PHPMailer\\PHPMailer::ENCRYPTION_STARTTLS;
+$mail->SMTPAuth   = true;
+$mail->AuthType   = 'PLAIN';
+$mail->Username   = $row['smtp_user'];     // this login = mail leaves from $row['source_ip']
+$mail->Password   = $row['smtp_pass'];${c.smtp_auth.tls_certificate ? '' : `
+$mail->SMTPOptions = ['ssl' => ['verify_peer' => false, 'verify_peer_name' => false, 'allow_self_signed' => true]];`}`;
+  const sqlBox = h('textarea', { rows: 12, readonly: true }, '');
+  const csvBox = h('textarea', { rows: 6, readonly: true }, '');
+  const table = h('div', {});
+  const redraw = () => {
+    sqlBox.value = sql(); csvBox.value = csv();
+    table.replaceChildren(h('table', {}, h('thead', {}, h('tr', {}, ['SMTP user', 'Password', 'Sends from IP', 'Host', 'Port'].map((x) => h('th', {}, x)))),
+      h('tbody', {}, rows().map((r) => h('tr', {}, h('td', { class: 'mono' }, r.user), h('td', { class: 'mono' }, r.pass), h('td', { class: 'mono' }, r.ip), h('td', {}, r.host), h('td', {}, r.port))))));
+  };
+  const download = () => {
+    const a = h('a', { href: URL.createObjectURL(new Blob([csv()], { type: 'text/csv' })), download: `smtp-users-${S.server.name}.csv` });
+    document.body.append(a); a.click(); a.remove();
+  };
+  redraw();
+  const dlg = modal(`SMTP credentials (${users.length})`, h('div', {},
+    h('div', { class: 'errors' }, 'Copy or download these passwords NOW. After you save, only hashes are kept and the passwords cannot be shown again.'),
+    h('div', { class: 'form', style: 'margin-bottom:10px' },
+      field('SMTP host your app connects to', h('input', { value: o.host, oninput: (e) => { o.host = e.target.value.trim(); redraw(); } })),
+      field('MySQL table name', h('input', { value: o.table, oninput: (e) => { o.table = e.target.value.trim() || 'smtp_servers'; redraw(); } }))),
+    table,
+    h('div', { class: 'row', style: 'margin:12px 0 6px' }, h('strong', {}, 'MySQL'), h('button', { class: 'sm', onclick: () => navigator.clipboard.writeText(sql()).then(() => toast('SQL copied')) }, 'Copy SQL')), sqlBox,
+    h('div', { class: 'row', style: 'margin:12px 0 6px' }, h('strong', {}, 'CSV'), h('button', { class: 'sm', onclick: download }, 'Download CSV')), csvBox,
+    h('div', { class: 'row', style: 'margin:12px 0 6px' }, h('strong', {}, 'PHP (PHPMailer) using the table'), h('button', { class: 'sm', onclick: () => navigator.clipboard.writeText(php).then(() => toast('Copied')) }, 'Copy')),
+    h('pre', { class: 'code' }, php),
+    h('p', { class: 'help', style: 'margin-top:10px' }, 'After saving: open Deploy and push the config, then use “Test a login” for one of the users.')),
+  [h('button', { onclick: download }, 'Download CSV'),
+    S.dirty ? h('button', { class: 'primary', onclick: async () => { await saveConfig(); dlg.close(); } }, 'I copied them - Save config') : null]);
+}
+
 // ----------------------------------------------------------------- DKIM tab
 function dnsRecord(d) {
   if (!d.public_key) return null;
@@ -656,7 +989,8 @@ function tabDkim() {
           }));
         } }, 'Generate key'))) : null,
     h('div', { class: 'card' },
-      h('div', { class: 'row', style: 'margin-bottom:10px' }, h('h2', { style: 'margin:0;flex:1' }, 'Signing domains'),
+      h('div', { class: 'row', style: 'margin-bottom:10px' }, h('h2', { style: 'margin:0;flex:1' }, `Sending domains (${c.dkim.length})`),
+        c.dkim.length ? h('button', { onclick: async () => { for (const d of c.dkim) await checkDns(d.domain, true); renderTab(); } }, 'Check DNS for all') : null,
         isAdmin() ? h('button', { onclick: () => { c.dkim.push({ domain: '', selector: 'default', algo: 'sha256', public_key: '' }); markDirty(); renderTab(); } }, '+ Add existing key') : null),
       c.dkim.length ? c.dkim.map((d, i) => h('div', { class: 'pool', style: 'margin-bottom:10px' },
         h('div', { class: 'form' },
@@ -667,9 +1001,36 @@ function tabDkim() {
           h('button', { class: 'sm', onclick: () => navigator.clipboard.writeText(dnsRecord(d)).then(() => toast('Copied')) }, 'Copy')),
         h('pre', { class: 'code', style: 'white-space:pre-wrap;word-break:break-all;margin-top:6px' }, dnsRecord(d)))
           : h('p', { class: 'small muted' }, 'No public key recorded - key must already exist on the server at the path above.'),
-        isAdmin() ? h('div', { style: 'margin-top:8px' }, h('button', { class: 'sm danger', onclick: () => { c.dkim.splice(i, 1); markDirty(); renderTab(); } }, 'Stop signing this domain')) : null))
+        dnsResult(d.domain),
+        h('div', { class: 'row', style: 'margin-top:8px' },
+          h('button', { class: 'sm', onclick: () => checkDns(d.domain) }, 'Check DNS (SPF / DKIM / DMARC)'),
+          isAdmin() ? h('button', { class: 'sm danger', onclick: () => { c.dkim.splice(i, 1); markDirty(); renderTab(); } }, 'Stop signing this domain') : null)))
         : h('div', { class: 'empty' }, 'No DKIM domains configured.')),
     h('div', { class: 'card' }, h('h2', {}, 'Signed headers'), field('Headers included in the DKIM signature', listInp(c, 'dkim_headers', 'From, To, Subject…'))));
+}
+
+
+async function checkDns(domain, quiet) {
+  S.dns = S.dns || {};
+  try { S.dns[domain] = await api('POST', `/api/servers/${S.server.id}/dns-check`, { domain }); }
+  catch (e) { S.dns[domain] = { error: e.message }; }
+  if (!quiet) renderTab();
+}
+function dnsResult(domain) {
+  const r = (S.dns || {})[domain];
+  if (!r) return null;
+  if (r.error) return h('div', { class: 'errors', style: 'margin-top:8px' }, r.error);
+  const ipEntries = Object.entries(r.spf.ips || {});
+  const covered = ipEntries.filter(([, v]) => v).length;
+  const b = (ok, text, warn) => h('span', { class: 'badge ' + (ok ? 'ok' : warn ? 'warn' : 'bad') }, text);
+  return h('div', { class: 'kv', style: 'margin-top:10px' },
+    h('div', {}, 'SPF'), h('div', {}, r.spf.record ? b(r.spf.ok, r.spf.ok ? 'found' : r.spf.note) : b(false, 'missing'), ' ',
+      ipEntries.length ? b(covered === ipEntries.length, `${covered}/${ipEntries.length} IPs listed`, true) : null,
+      ipEntries.length && covered < ipEntries.length ? h('div', { class: 'small muted' }, 'Not listed by ip4:/ip6: ' + ipEntries.filter(([, v]) => !v).map(([k]) => k).join(', ') + ' (includes are not expanded)') : null,
+      r.spf.record ? h('div', { class: 'mono small', style: 'word-break:break-all' }, r.spf.record) : null),
+    h('div', {}, 'DKIM'), h('div', {}, r.dkim && r.dkim.name ? [b(r.dkim.published, r.dkim.published ? 'published' : 'not published'), ' ',
+      r.dkim.published ? b(r.dkim.matches, r.dkim.matches ? 'matches key' : 'different key') : null, h('div', { class: 'mono small' }, r.dkim.name)] : h('span', { class: 'muted' }, 'no key in portal')),
+    h('div', {}, 'DMARC'), h('div', {}, b(r.dmarc.ok, r.dmarc.ok ? 'found' : 'missing'), r.dmarc.record ? h('div', { class: 'mono small' }, r.dmarc.record) : null));
 }
 
 // -------------------------------------------------------------- Domains tab

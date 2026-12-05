@@ -168,5 +168,46 @@ class SmtpUserTests(unittest.TestCase):
         self.assertIn("install -m 0640", s)
 
 
+class V12Tests(unittest.TestCase):
+    def test_ehlo_mode_defaults_and_rdns_fields(self):
+        c = g.normalize({"sources": [
+            {"name": "a", "source_address": "203.0.113.1"},
+            {"name": "b", "source_address": "203.0.113.2", "ehlo_domain": "mta2.example.com", "ptr": "x.example.com.", "fcrdns": 1}]})
+        self.assertEqual(c["sources"][0]["ehlo_mode"], "auto")
+        self.assertEqual(c["sources"][1]["ehlo_mode"], "manual")
+        self.assertEqual(c["sources"][1]["ptr"], "x.example.com")
+        self.assertTrue(c["sources"][1]["fcrdns"])
+        with self.assertRaises(g.ConfigError):
+            g.normalize({"sources": [{"name": "a", "source_address": "203.0.113.1", "ehlo_mode": "magic"}]})
+
+    def test_pool_tenants_without_smtp_users(self):
+        c = g.normalize({"sources": [{"name": "a", "source_address": "203.0.113.1"}],
+                         "pools": [{"name": "pool-a", "members": [{"source": "a"}]}]})
+        q = tomllib.loads(g.render_queues(c))
+        self.assertEqual(q["tenant"]["__pool__pool-a"]["egress_pool"], "pool-a")
+
+    def test_queue_actions(self):
+        self.assertIn("suspend --domain yahoo.com", scripts.queue_action({}, "pause", "domain", "yahoo.com"))
+        self.assertIn("suspend --everything", scripts.queue_action({}, "pause", "domain", "*"))
+        self.assertIn("bounce --tenant acme", scripts.queue_action({}, "delete", "tenant", "acme"))
+        self.assertIn("bounce --everything", scripts.queue_action({}, "delete_all"))
+        self.assertIn("api/admin/suspend/v1", scripts.queue_action({}, "resume", "domain", "gmail.com"))
+        # targets are shell-quoted
+        self.assertIn("'a;b'", scripts.queue_action({}, "pause", "domain", "a;b"))
+
+    def test_test_message_has_message_id(self):
+        import json, re, shlex
+        sc = scripts.test_send("127.0.0.1:8000", "a@example.com", "b@example.org", "__pool__p1", route_label="pool p1")
+        payload = json.loads(shlex.split(re.search(r"-d (.+)$", sc, re.M).group(1))[0])
+        content = payload["content"]
+        for h in ("Message-ID: <", "Date: ", "MIME-Version: 1.0", "X-Tenant: __pool__p1"):
+            self.assertIn(h, content)
+
+    def test_spf_cover(self):
+        from kumoportal.app import spf_covers
+        r = spf_covers("v=spf1 ip4:203.0.113.0/24 include:x ~all", ["203.0.113.9", "198.51.100.1"])
+        self.assertEqual(r, {"203.0.113.9": True, "198.51.100.1": False})
+
+
 if __name__ == "__main__":
     unittest.main()

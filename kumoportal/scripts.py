@@ -276,6 +276,47 @@ echo "DKIM_PUB=$({extract})"
 """
 
 
+def dkim_import(domain, selector, private_key_pem, overwrite=False):
+    """Install an EXISTING DKIM private key (moved from another server / provider).
+    Checks it with openssl, detects RSA / Ed25519, prints the public key for the DNS record."""
+    d = f"{DKIM_DIR}/{domain}"
+    key = f"{d}/{selector}.key"
+    b64 = base64.b64encode(private_key_pem.strip().encode() + b"\n").decode()
+    return PREAMBLE + f"""
+umask 077
+mkdir -p {q(d)}
+TMP=$(mktemp {q(d)}/.import.XXXXXX)
+trap 'rm -f "$TMP"' EXIT
+echo {q(b64)} | base64 -d > "$TMP"
+if ! openssl pkey -in "$TMP" -noout 2>/dev/null; then
+  echo "ERROR: this is not a valid PEM private key (it must start with -----BEGIN ... PRIVATE KEY-----)."
+  echo "       Encrypted keys (with a passphrase) are not supported - decrypt it first: openssl pkey -in old.key -out new.key"
+  exit 4
+fi
+if openssl pkey -in "$TMP" -text -noout 2>/dev/null | head -1 | grep -qi ed25519; then KT=ed25519
+  PUB=$(openssl pkey -in "$TMP" -pubout -outform DER | tail -c 32 | base64 -w0)
+else KT=rsa
+  BITS=$(openssl pkey -in "$TMP" -text -noout 2>/dev/null | head -1 | grep -oE '[0-9]+' | head -1)
+  [ -n "$BITS" ] && [ "$BITS" -lt 1024 ] && {{ echo "ERROR: RSA key is only $BITS bits - use at least 1024 (2048 recommended)."; exit 4; }}
+  PUB=$(openssl pkey -in "$TMP" -pubout -outform PEM 2>/dev/null | grep -v -- '-----' | tr -d '\\n')
+  echo "==> RSA key, $BITS bits"
+fi
+if [ -f {q(key)} ] && ! cmp -s "$TMP" {q(key)} && [ "{1 if overwrite else 0}" != "1" ]; then
+  echo "ERROR: {key} already exists with a DIFFERENT key. Tick 'overwrite' to replace it."
+  exit 5
+fi
+if [ -f {q(key)} ] && ! cmp -s "$TMP" {q(key)}; then cp -a {q(key)} {q(key)}.bak-$(date +%Y%m%d%H%M%S) && echo "==> Old key backed up next to it"; fi
+mv "$TMP" {q(key)}
+trap - EXIT
+openssl pkey -in {q(key)} -pubout -out {q(d)}/{q(selector)}.pub 2>/dev/null || true
+chown -R kumod:kumod {q(DKIM_DIR)} 2>/dev/null || true
+chmod 600 {q(key)}
+echo "==> Installed {key} (owner kumod, mode 600)"
+echo "DKIM_KTYPE=$KT"
+echo "DKIM_PUB=$PUB"
+"""
+
+
 def test_send(http_listen, sender, recipient, tenant="", tenant_header="X-Tenant", subject="KumoPortal test",
               route_label=""):
     """Inject a properly formed test message (Message-ID, Date, MIME headers) via the HTTP API."""
@@ -326,6 +367,8 @@ def actions(cfg):
         "disk": ("Spool & log disk usage", "df -h /var/spool/kumomta /var/log/kumomta 2>/dev/null; du -sh /var/spool/kumomta/* 2>/dev/null"),
         "ips": ("Interface IPs", "ip -o addr show scope global"),
         "policy_ls": ("Policy files on server", f"ls -la {POLICY_DIR}; echo; ls -1t /opt/kumomta/etc/policy-backups 2>/dev/null | head"),
+        "security": ("Security check (OpenSSH CVEs, firewall, SSH config, open relay, file permissions)",
+                     _remote_py("security-check.sh")),
         "recent_log": ("Latest delivery log lines", "f=$(ls -1t /var/log/kumomta/* 2>/dev/null | head -1); [ -n \"$f\" ] && (zstdcat \"$f\" 2>/dev/null || cat \"$f\") | tail -n 30"),
     }
 

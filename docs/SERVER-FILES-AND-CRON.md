@@ -2,7 +2,39 @@
 
 This page lists every cron job, scheduled timer, service, file and folder that KumoPortal creates or uses, so an admin always knows what is running on the box.
 
-## Cron jobs and timers
+## Which cron jobs to run (short answer)
+
+| # | Cron / timer | Needed? | How it gets there |
+|---|---|---|---|
+| 1 | **Log cleanup** (`/etc/cron.d/kumoportal-log-cleanup`) | **Required.** Without it, `/var/log/kumomta` grows until the disk is full | Portal → Listeners & settings → **Log cleanup → Apply on server** (or paste the file below) |
+| 2 | **Certificate renewal** (`certbot.timer`) | Required if you use Let's Encrypt | installed automatically by **Get certificate**. Do **not** add a second certbot cron |
+| 3 | **Security updates** (`apt-daily-upgrade.timer`, unattended-upgrades) | **Strongly recommended** | `apt install unattended-upgrades && dpkg-reconfigure -plow unattended-upgrades` |
+| 4 | **Daily backup** of portal data and keys | **Recommended** | paste `/etc/cron.d/kumoportal-extra` below |
+| 5 | **Weekly security check** report | Recommended | same file below |
+
+Nothing else is needed. KumoMTA retries, TSA shaping and the portal's own job cleanup (30 days) run by themselves.
+
+### Copy-paste: `/etc/cron.d/kumoportal-extra` (items 4 and 5)
+
+```cron
+# KumoPortal extras: daily backup (kept 14 days) + weekly security report
+SHELL=/bin/bash
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+# 02:40 every day: back up portal data, policy, DKIM keys and TLS certificates
+40 2 * * * root mkdir -p /root/kumo-backups && tar -czf /root/kumo-backups/kumo-$(date +\%F).tar.gz /var/lib/kumoportal /opt/kumomta/etc/policy /opt/kumomta/etc/dkim /opt/kumomta/etc/tls 2>/dev/null; find /root/kumo-backups -name 'kumo-*.tar.gz' -mtime +14 -delete
+# 06:10 every Monday: security check, report in /var/log/kumoportal-security.log
+10 6 * * 1 root bash /opt/kumoportal/kumoportal/remote/security-check.sh > /var/log/kumoportal-security.log 2>&1
+```
+
+```bash
+sudo nano /etc/cron.d/kumoportal-extra      # paste the block above
+sudo chmod 644 /etc/cron.d/kumoportal-extra
+ls /etc/cron.d/                              # kumoportal-log-cleanup  kumoportal-extra  (+ system files)
+```
+
+In cron files, `%` must be written as `\%`, as shown above. Copy the backups **off the server** too (another server or cloud storage), because a backup on the same disk does not survive a dead disk.
+
+## Cron jobs and timers (details)
 
 | # | What | Where | Schedule | Created by |
 |---|---|---|---|---|

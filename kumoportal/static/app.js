@@ -2,7 +2,7 @@
 /* KumoPortal single-page UI - no build step, no external dependencies. */
 
 const $app = document.getElementById('app');
-const UI_VERSION = '1.4.3';
+const UI_VERSION = '1.4.4';
 let ME = null;
 const S = { server: null, cfg: null, saved: '', dirty: false, errors: '', ptr: {}, preview: null, showDiff: true, history: [] };
 
@@ -1411,7 +1411,9 @@ function tabDkim() {
           act(() => api('POST', `/api/servers/${S.server.id}/dkim/generate`, g)).then((r) => openJob(r.job_id, async () => {
             setCfg(await api('GET', `/api/servers/${S.server.id}/config`)); renderTab();
           }));
-        } }, 'Add domain'))) : null,
+        } }, 'Add domain'),
+        h('button', { onclick: () => importDkimDialog((document.getElementById('newdom') || {}).value?.trim() || '') }, 'Import existing key…')),
+      h('p', { class: 'help', style: 'margin-top:8px' }, 'Already sending from this domain somewhere else (PowerMTA, another server, an ESP)? Use "Import existing key…" and paste that DKIM private key: the DNS record you already published keeps working, nothing to change in DNS.')) : null,
     h('div', { class: 'card' },
       h('div', { class: 'row', style: 'margin-bottom:10px' }, h('h2', { style: 'margin:0;flex:1' }, `DNS records & keys (${c.dkim.length})`),
         c.dkim.length ? h('button', { onclick: async () => { for (const d of c.dkim) await checkDns(d.domain, true); renderTab(); } }, 'Check DNS for all') : null,
@@ -1433,6 +1435,29 @@ function tabDkim() {
     h('div', { class: 'card' }, h('h2', {}, 'Signed headers'), field('Headers included in the DKIM signature', listInp(c, 'dkim_headers', 'From, To, Subject…'))));
 }
 
+
+// Install an existing DKIM private key on the server (domain moved from another MTA / provider)
+function importDkimDialog(domain) {
+  const f = { domain: domain || '', selector: '', private_key: '', overwrite: false };
+  const err = h('div', {});
+  const dlg = modal('Import an existing DKIM key', h('div', {},
+    h('p', { class: 'help' }, 'Paste the PRIVATE key of a domain that already has a DKIM record in DNS. Find the selector in your DNS: the TXT record is named <selector>._domainkey.<domain> (e.g. s1._domainkey.example.com → selector "s1"). The key is written to /opt/kumomta/etc/dkim/<domain>/<selector>.key (owner kumod, mode 600); it is never stored in the portal database or job history.'),
+    h('div', { class: 'form' },
+      field('Domain', h('input', { value: f.domain, placeholder: 'example.com', oninput: (e) => { f.domain = e.target.value.trim(); } })),
+      field('Selector', h('input', { placeholder: 's1 / default / k1', oninput: (e) => { f.selector = e.target.value.trim(); } }))),
+    field('Private key (PEM)', h('textarea', { rows: 10, spellcheck: false, autocomplete: 'off', placeholder: '-----BEGIN PRIVATE KEY-----\n…\n-----END PRIVATE KEY-----',
+      style: 'font-family:monospace;font-size:12px', oninput: (e) => { f.private_key = e.target.value; } })),
+    h('div', { style: 'margin-top:8px' }, chkLocal(f, 'overwrite', 'Replace the key if this selector already has a different one (old key is backed up)')),
+    err),
+    h('button', { class: 'primary', onclick: async () => {
+      if (S.dirty) { toast('Save your config changes first.', true); return; }
+      try {
+        const r = await api('POST', `/api/servers/${S.server.id}/dkim/import`, f);
+        dlg.close();
+        openJob(r.job_id, async () => { setCfg(await api('GET', `/api/servers/${S.server.id}/config`)); renderTab(); });
+      } catch (e) { err.replaceChildren(h('div', { class: 'errors', style: 'margin-top:10px' }, e.message)); }
+    } }, 'Import key'));
+}
 
 async function checkDns(domain, quiet) {
   S.dns = S.dns || {};

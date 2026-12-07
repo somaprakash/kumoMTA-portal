@@ -1,4 +1,4 @@
-# KumoPortal user guide (v1.4.3)
+# KumoPortal user guide (v1.4.4)
 
 This guide explains every screen of KumoPortal, in the order you normally use them: from installing the portal to sending mail and watching it go out.
 
@@ -21,7 +21,7 @@ This guide explains every screen of KumoPortal, in the order you normally use th
 13. [Monitor (PowerMTA-style)](#13-monitor-powermta-style)
 14. [Live monitor](#14-live-monitor)
 15. [KUMO Force restart and Config check](#15-kumo-force-restart-and-config-check)
-16. [Console and job history](#16-console-and-job-history)
+16. [Console, Security check and job history](#16-console-security-check-and-job-history)
 17. [Portal settings](#17-portal-settings)
 18. [SMTP settings for applications](#18-smtp-settings-for-applications)
 19. [Troubleshooting](#19-troubleshooting)
@@ -151,8 +151,46 @@ Open it from the left sidebar (**Domains**) or the server tab of the same name.
 
 * **Domains – N added:** every domain you added, its DKIM selector, the DNS status, and how many mails it sent on the chosen date (received / delivered / deferred / failed / rate).
 * Domains that sent mail but are **not added** are flagged *not added – not signed*. Click **Add** to fill in the form below.
-* **Add a new domain:** type the domain and click **Add domain**. A DKIM key is created on the server at `/opt/kumomta/etc/dkim/<domain>/<selector>.key`.
+* **Add a new domain:** type the domain and click **Add domain** (a new key is created), or **Import existing key…** for a domain that already has DKIM in DNS. Both are explained step by step below.
 * **DNS records & keys:** the DKIM TXT record to publish, plus **Check DNS** for SPF / DKIM / DMARC.
+
+### 8a. Add a domain manually, step by step (new key)
+
+1. Open **Domains** (sidebar) → **Add a new domain**.
+2. **Domain:** `example.com`. **Selector:** any short name, by default `sYYYYMM` (for example `s202612`). **Algorithm:** RSA-SHA256 (works everywhere). **Key size:** 2048.
+3. Click **Add domain**. A job creates the key on the server and prints the DNS record:
+   `s202612._domainkey.example.com  TXT  "v=DKIM1; k=rsa; p=MIIBIjANBg…"`
+4. Add that TXT record at your DNS provider. Long values are split into 255-character pieces automatically by most providers.
+5. Add or extend **SPF** and **DMARC** (table below).
+6. Click **Check DNS**. When SPF, DKIM and DMARC are all green, click **Deploy**. From now on every mail with `From: …@example.com` is signed.
+
+### 8b. Use an existing domain and its existing DKIM key (moving from PowerMTA / another server)
+
+If the domain already has a DKIM record in DNS, **reuse its private key**. Then you do not touch DNS, and the old signatures stay valid.
+
+1. **Find the selector.** It is the first part of the existing DNS record name: `k1._domainkey.example.com` → selector `k1`. Or look at a received mail: header `DKIM-Signature: … s=k1; d=example.com`.
+2. **Get the private key** from the old system, for example:
+   * PowerMTA: the file named in `<domain-key k1,example.com,/etc/pmta/dkim/example.com.pem>`;
+   * another KumoMTA, Postfix/OpenDKIM: `/etc/opendkim/keys/example.com/k1.private` or similar;
+   * an ESP: export it from their panel if they allow it. If not, create a new key (8a).
+
+   It must look like `-----BEGIN PRIVATE KEY-----` or `-----BEGIN RSA PRIVATE KEY-----`. A key with a password (`ENCRYPTED`) must be decrypted first: `openssl pkey -in old.key -out plain.key`.
+3. **Domains → Add a new domain → Import existing key…** Enter the domain and selector, paste the private key, and click **Import key**.
+4. The job checks the key, installs it as `/opt/kumomta/etc/dkim/<domain>/<selector>.key` (owner `kumod`, mode 600) and prints the matching DNS record. **Compare it with the record already in DNS: the `p=` value must be identical.** If it differs, you pasted the wrong key or the wrong selector.
+5. Click **Check DNS**. DKIM should show *published* and *matches key*. Then **Deploy**.
+
+The pasted key is sent to the server only once. It is **not** saved in the portal database or in the job history (the job shows "redacted"). If a different key already exists for that selector, import stops unless you tick *Replace*, and then the old key is backed up next to it.
+
+**Doing it by hand on the server instead** (same result):
+
+```bash
+sudo mkdir -p /opt/kumomta/etc/dkim/example.com
+sudo nano /opt/kumomta/etc/dkim/example.com/k1.key          # paste the private key
+sudo chown -R kumod:kumod /opt/kumomta/etc/dkim && sudo chmod 600 /opt/kumomta/etc/dkim/example.com/k1.key
+openssl pkey -in /opt/kumomta/etc/dkim/example.com/k1.key -pubout | grep -v -- ----- | tr -d '\n'; echo   # public key = p= value
+```
+
+Then in the portal: **Domains → DNS records & keys → + Add existing key**, enter domain `example.com`, selector `k1`, algorithm RSA → **Save → Deploy**.
 
 Records to publish for each sending domain:
 
@@ -279,11 +317,11 @@ The result is one of:
 * *files differ*: the config on the server is valid but older than the portal's. Click **Deploy**;
 * *N problem(s)*: see the lines marked `MISSING` or `INVALID`.
 
-## 16. Console and job history
+## 16. Console, Security check and job history
 
 ![Console](screenshots/17-console.png)
 
-The Console has one-click commands (status, queue summary, ports, disk, latest log lines and more) and a command box. Every command runs as a **job** with live output, and the job is kept in **Job history** for 30 days. Scripts that contain passwords are stored redacted.
+The Console has one-click commands (status, queue summary, ports, disk, latest log lines and more) and a command box. **Security check** checks OpenSSH against known CVEs, the SSH settings, the firewall, open relay and file permissions, and prints PASS / WARN / FAIL with fixes. See [SECURITY.md](SECURITY.md). Every command runs as a **job** with live output, and the job is kept in **Job history** for 30 days. Scripts that contain passwords are stored redacted.
 
 ![Jobs](screenshots/23-jobs.png)
 

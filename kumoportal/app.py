@@ -24,7 +24,7 @@ from .secretbox import SecretBox
 from .store import Store, hash_password, verify_password
 
 STATIC_DIR = os.path.join(os.path.dirname(__file__), "static")
-VERSION = "1.4.3"
+VERSION = "1.4.4"
 EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
 HOST_RE = re.compile(r"^[A-Za-z0-9.:_-]{1,253}$")
 USER_RE = re.compile(r"^[a-z_][a-z0-9_.-]{0,31}$")
@@ -585,6 +585,44 @@ class Portal:
             jid = self.jobs.submit(s, "dkim", f"DKIM key {sel}._domainkey.{dom}", script, user["username"],
                                    timeout=120, on_done=done)
             self.store.audit(user["username"], "dkim.generate", {"server": s["name"], "domain": dom})
+            return {"job_id": jid}
+
+        @r("POST", S + "/dkim/import", role="admin")
+        def dkim_import(req, user, sid):
+            """Use an existing DKIM private key (e.g. moved from PowerMTA or another provider)."""
+            s = self._server(sid)
+            b = req.json()
+            dom, sel = (b.get("domain") or "").strip().lower(), (b.get("selector") or "").strip()
+            pem = (b.get("private_key") or "").strip()
+            if not generator.DOMAIN_RE.match(dom) or not generator.NAME_RE.match(sel):
+                raise HttpError(400, "Invalid domain or selector")
+            if not re.search(r"-----BEGIN [A-Z ]*PRIVATE KEY-----", pem) or len(pem) > 16000:
+                raise HttpError(400, "Paste the PRIVATE key in PEM format (-----BEGIN ... PRIVATE KEY-----)")
+            if "ENCRYPTED" in pem:
+                raise HttpError(400, "This key is password-protected. Decrypt it first: openssl pkey -in old.key -out new.key")
+            sid_i = int(sid)
+
+            def done(code, output):
+                m = re.search(r"^DKIM_PUB=(\S+)$", output, re.M)
+                kt = re.search(r"^DKIM_KTYPE=(\S+)$", output, re.M)
+                if code != 0 or not m:
+                    return None
+                ktype = kt.group(1) if kt else "rsa"
+                srv = self.store.get_server(sid_i)
+                cfg = srv["config"]
+                entries = [d for d in cfg.get("dkim", []) if d.get("domain") != dom]
+                entries.append({"domain": dom, "selector": sel, "algo": "ed25519" if ktype == "ed25519" else "sha256",
+                                "public_key": m.group(1), "key_type": ktype, "imported": True})
+                cfg["dkim"] = sorted(entries, key=lambda d: d["domain"])
+                self.store.x("UPDATE servers SET config=? WHERE id=?", (json.dumps(cfg), sid_i))
+                return (f"\n==> Saved to portal. Your DNS must have this TXT record (if you moved the key, it already does):\n"
+                        f"{sel}._domainkey.{dom}  TXT  \"v=DKIM1; k={ktype}; p={m.group(1)}\"\n"
+                        "==> Click Check DNS, then Deploy to start signing.\n")
+
+            jid = self.jobs.submit(s, "dkim", f"Import DKIM key {sel}._domainkey.{dom}",
+                                   scripts.dkim_import(dom, sel, pem, bool(b.get("overwrite"))), user["username"],
+                                   timeout=60, on_done=done, stored_script="(redacted: contains a DKIM private key)")
+            self.store.audit(user["username"], "dkim.import", {"server": s["name"], "domain": dom, "selector": sel})
             return {"job_id": jid}
 
         @r("POST", S + "/test-send", role="admin")

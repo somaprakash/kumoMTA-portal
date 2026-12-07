@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.4.4 — 2026-12-07
+
+- **Import existing DKIM key** (Domains → Import existing key…): paste the private key of a domain that already sends elsewhere; checked with openssl (RSA / Ed25519), installed as kumod mode 600, old key backed up, DNS record shown; never stored in the DB or job history.
+- **Security check** (Console, or `remote/security-check.sh`): pending security updates, OpenSSH vs CVE-2024-6387 / CVE-2025-26465 / CVE-2025-26466 patched versions, SSH config, fail2ban, firewall, public ports (8000/8008/3306), open relay, DKIM / portal file permissions.
+- Docs: how it works, server requirements & limitations, security hardening, cron jobs (required vs recommended), version history, detailed PDF. Git history now has one tagged commit per version.
+
 ## 1.4.3 — 2026-12-07
 
 - **Ports & IPs:** ports 25 and 587 are always listed (with an "Enable port" button when off); matrix shows every SMTP user even when login is off.
@@ -32,11 +38,14 @@
   shows the delivery result (delivered / deferred / bounced + the provider's reply), **Reset** and **Reset hidden
   passwords** with a **Deploy now** banner. Passwords are kept encrypted in the portal (key in /var/lib/kumoportal/secret.key);
   KumoMTA still receives salted hashes only.
-- Deploy: pre-flight checks (sending IPs exist, listen IP exists, port free), safe recovery when a restart fails
-  (reset-failed + start previous policy), clear KumoMTA error lines.
+- SMTP AUTH users may relay (`relay_from_authz`): fixes `550 5.7.1 relaying not permitted` after a successful login.
+
+## 1.2.1
+- Fixed empty `relay_hosts` table that broke the 587 listener (placeholder `0.0.0.0/32`).
 - Save rejects conflicting listeners (e.g. 0.0.0.0:25 together with 203.0.113.12:25).
-- Fixed: empty relay_hosts table broke the 587 listener; login test now uses the configured listen IP.
-- Installer always restarts the service; the UI warns if the running service is an older version.
+- Deploy pre-flight checks (sending IPs exist, listen IP exists, port free); restart recovery (reset-failed + previous policy) with clear KumoMTA error lines.
+- Installer always restarts the service and prints the running version; UI warns if the service is older than the page.
+- Login test uses the configured listen IP.
 
 ## 1.2.0
 - **Monitor tab (PowerMTA console style):** accounting log (date/time, IP, from, to, action, report) read from the

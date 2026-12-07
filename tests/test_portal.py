@@ -333,6 +333,13 @@ class OpsScriptTests(unittest.TestCase):
         self.assertNotIn("secretpw", sc)  # passwords travel base64 inside the args, never as plain text
         self.assertIn("PORT_CHECK_DONE", sc)
 
+    def test_dkim_import(self):
+        from kumoportal import scripts
+        sc = scripts.dkim_import("example.com", "s1", "-----BEGIN PRIVATE KEY-----\nMIIsecret\n-----END PRIVATE KEY-----")
+        self._syntax(sc)
+        self.assertNotIn("MIIsecret", sc)  # the key travels base64-encoded, never as plain text
+        self.assertIn("DKIM_PUB=", sc)
+
 
 if __name__ == "__main__":
     unittest.main()

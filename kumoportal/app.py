@@ -2,6 +2,7 @@
 import argparse
 import difflib
 import http.cookies
+import hashlib
 import json
 import mimetypes
 import os
@@ -23,7 +24,7 @@ from .secretbox import SecretBox
 from .store import Store, hash_password, verify_password
 
 STATIC_DIR = os.path.join(os.path.dirname(__file__), "static")
-VERSION = "1.4.0"
+VERSION = "1.4.1"
 EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
 HOST_RE = re.compile(r"^[A-Za-z0-9.:_-]{1,253}$")
 USER_RE = re.compile(r"^[a-z_][a-z0-9_.-]{0,31}$")
@@ -484,10 +485,7 @@ class Portal:
             except generator.ConfigError as e:
                 raise HttpError(400, "Saved config is invalid:\n" + str(e))
             files = generator.render_all(cfg)
-            listens = list(cfg["smtp_listen"])
-            if cfg["smtp_auth"]["enabled"] and any(u["enabled"] for u in cfg["smtp_users"]) and not cfg.get("custom_init_lua", "").strip():
-                listens += cfg["smtp_auth"]["listen"]
-            source_ips = [x["source_address"] for x in cfg["sources"] if x.get("enabled")]
+            listens, source_ips = self._listens(cfg)
             return self._deploy_files(s, files, b, user, note=b.get("note", ""), listens=listens, source_ips=source_ips)
 
         @r("GET", S + "/versions")
@@ -663,6 +661,36 @@ class Portal:
             self.store.audit(user["username"], "log_retention", {"server": s["name"], "days": days})
             return {"job_id": jid}
 
+        @r("POST", S + "/force-restart", role="admin")
+        def force_restart(req, user, sid):
+            s = self._server(sid)
+            try:
+                listens, _ = self._listens(generator.normalize(s["config"]))
+            except generator.ConfigError:
+                listens = []
+            jid = self.jobs.submit(s, "force-restart", "KUMO force restart", scripts.force_restart(listens),
+                                   user["username"], timeout=300)
+            self.store.audit(user["username"], "force_restart", {"server": s["name"]})
+            return {"job_id": jid}
+
+        @r("POST", S + "/config-check")
+        def config_check(req, user, sid):
+            s = self._server(sid)
+            try:
+                cfg = generator.normalize(s["config"])
+            except generator.ConfigError as e:
+                raise HttpError(400, "Saved config is invalid:\n" + str(e))
+            files = generator.render_all(cfg)
+            expected = {p: hashlib.sha256(c.encode()).hexdigest() for p, c in files.items()}
+            extra = [(f"DKIM {d['domain']}", generator.dkim_key_path(d["domain"], d["selector"])) for d in cfg["dkim"]]
+            sa = cfg["smtp_auth"]
+            if sa.get("tls_certificate"):
+                extra += [("TLS certificate", sa["tls_certificate"]), ("TLS key", sa["tls_private_key"])]
+            listens, source_ips = self._listens(cfg)
+            jid = self.jobs.submit(s, "config-check", "Config check",
+                                   scripts.config_check(expected, listens, source_ips, extra), user["username"], timeout=120)
+            return {"job_id": jid}
+
         # ESP-style credentials ---------------------------------------
         @r("GET", S + r"/smtp-users/([^/]+)/password", role="admin")
         def smtp_user_password(req, user, sid, uname):
@@ -814,6 +842,13 @@ class Portal:
         if out["key_path"] and not os.path.isfile(out["key_path"]):
             raise HttpError(400, f"Key file not found on portal host: {out['key_path']}")
         return out
+
+    @staticmethod
+    def _listens(cfg):
+        listens = list(cfg["smtp_listen"])
+        if cfg["smtp_auth"]["enabled"] and any(u["enabled"] for u in cfg["smtp_users"]) and not cfg.get("custom_init_lua", "").strip():
+            listens += cfg["smtp_auth"]["listen"]
+        return listens, [x["source_address"] for x in cfg["sources"] if x.get("enabled")]
 
     def _deploy_files(self, s, files, opts, user, note="", listens=None, source_ips=None):
         vid = self.store.x("INSERT INTO versions(server_id,files,note,status,created,created_by) VALUES(?,?,?,?,?,?)",

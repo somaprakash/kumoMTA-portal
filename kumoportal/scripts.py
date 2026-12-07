@@ -526,3 +526,141 @@ find /var/log/kumomta -type f -mtime +{days - 1} -print -delete | sed 's/^/    d
 echo "==> After: $(du -sh /var/log/kumomta 2>/dev/null | cut -f1) in /var/log/kumomta"
 echo "==> Logs older than {days} day(s) will now be deleted automatically every night."
 """
+
+
+def _wait_up_fn(listens):
+    ports = " ".join(sorted({a.rpartition(":")[2] for a in (listens or [])}))
+    return f"""wait_up() {{
+  for i in $(seq 1 ${{1:-40}}); do
+    sleep 1
+    systemctl is-active --quiet kumomta || continue
+    ok=1
+    for p in {ports}; do ss -ltnpH "( sport = :$p )" 2>/dev/null | grep -q kumod || ok=0; done
+    [ "$ok" = 1 ] && [ "$i" -ge 3 ] && return 0
+  done
+  return 1
+}}"""
+
+
+def force_restart(listens=None):
+    """KUMO force restart: for when 'systemctl restart' hangs or the unit is stuck/failed.
+    Kills kumod hard (spooled mail is safe on disk), clears systemd's stuck jobs and failure
+    counter, frees a stuck deploy lock, checks the policy (falls back to the newest backup that
+    validates), starts kumomta and waits until it listens."""
+    return PREAMBLE + f"""
+POLICY={POLICY_DIR}
+if [ ! -x {KUMOD} ]; then echo "ERROR: KumoMTA is not installed on this host."; exit 3; fi
+echo "==> Before: kumomta is '$(systemctl is-active kumomta 2>/dev/null)', kumod pids: $(pgrep -d' ' -x kumod || echo none)"
+
+echo "==> Stopping any stuck portal deploy"
+fuser -k -9 /run/kumoportal-deploy.lock >/dev/null 2>&1 && echo "    killed a hung deploy" || echo "    none"
+rm -rf /opt/kumomta/etc/policy-staging/* 2>/dev/null
+
+echo "==> Cancelling queued systemd jobs for kumomta"
+for j in $(systemctl list-jobs --no-legend 2>/dev/null | awk '/kumomta/ {{print $1}}'); do systemctl cancel "$j" && echo "    cancelled job $j"; done
+
+echo "==> Killing kumod (queued mail stays safe in the spool)"
+systemctl kill -s SIGKILL kumomta 2>/dev/null
+pkill -9 -x kumod 2>/dev/null
+for i in $(seq 1 15); do pgrep -x kumod >/dev/null || break; sleep 1; done
+if pgrep -x kumod >/dev/null; then echo "ERROR: kumod could not be killed (pids: $(pgrep -d' ' -x kumod)). Reboot the server."; exit 9; fi
+echo "    kumod stopped"
+systemctl reset-failed kumomta 2>/dev/null
+
+echo "==> Checking ports are free"
+ss -ltnp 2>/dev/null | grep -E ':(25|587|465|8000) ' | grep -v kumod | sed 's/^/    IN USE: /' || echo "    ports free"
+
+echo "==> Validating the live policy"
+VOUT=$(timeout 60 {KUMOD} --policy $POLICY/init.lua --user kumod --validate 2>&1); VRC=$?
+if [ "$VRC" -ne 0 ]; then
+  echo "$VOUT" | grep -v 'fewer than 4 cores' | tail -15 | sed 's/^/    /'
+  echo "WARNING: live policy is INVALID - looking for the newest backup that validates"
+  BROKEN=/opt/kumomta/etc/policy-broken-$(date +%Y%m%d-%H%M%S)
+  cp -a $POLICY "$BROKEN" && echo "    saved broken policy to $BROKEN"
+  FOUND=""
+  for B in $(ls -1dt /opt/kumomta/etc/policy-backups/* 2>/dev/null | head -10); do
+    rm -f $POLICY/*.lua $POLICY/*.toml; cp -a "$B"/. $POLICY/
+    if timeout 60 {KUMOD} --policy $POLICY/init.lua --user kumod --validate >/dev/null 2>&1; then FOUND=$B; break; fi
+  done
+  if [ -z "$FOUND" ]; then
+    rm -f $POLICY/*.lua $POLICY/*.toml; cp -a "$BROKEN"/. $POLICY/
+    echo "ERROR: no valid backup found. Fix the config in the portal and Deploy."; exit 4
+  fi
+  echo "==> Restored policy from backup $FOUND"
+else
+  echo "    policy OK"
+fi
+
+{_wait_up_fn(listens)}
+echo "==> Starting kumomta"
+SINCE=$(date '+%Y-%m-%d %H:%M:%S')
+systemctl start --no-block kumomta
+if wait_up 40; then
+  echo "==> After: kumomta is '$(systemctl is-active kumomta)'. Listening:"
+  ss -ltnp 2>/dev/null | grep kumod | awk '{{print "    " $4}}'
+  echo "FORCE_RESTART_OK"
+else
+  echo "ERROR: kumomta did not come up. KumoMTA said:"
+  journalctl -u kumomta --since "$SINCE" --no-pager -o cat 2>/dev/null | grep -v 'fewer than 4 cores' | tail -25 | sed 's/^/    /'
+  exit 5
+fi
+"""
+
+
+def config_check(expected: dict, listens=None, source_ips=None, extra_files=None):
+    """Read-only: is the policy present on the server and does it match what the portal would deploy?
+    expected: {path: sha256 of the portal's version}. extra_files: [(label, path)] that must exist
+    (DKIM keys, TLS certificate)."""
+    clean = lambda v: str(v).replace("\n", " ").replace("|", " ")  # heredoc is quoted: plain text, no shell
+    extra = "\n".join(f"{clean(lbl)}|{clean(p)}" for lbl, p in (extra_files or []))
+    exp_lines = "\n".join(f"{clean(p).replace(' ', '')} {h}" for p, h in expected.items())
+    ip_checks = "\n".join(
+        f"ip -o addr show | awk '{{print $4}}' | cut -d/ -f1 | grep -qxF {q(ip)} && echo \"    OK       {ip}\" || "
+        f"{{ echo \"    MISSING  {ip} is not on any interface\"; BAD=$((BAD+1)); }}" for ip in (source_ips or []))
+    port_checks = "\n".join(
+        f"ss -ltnpH \"( sport = :{a.rpartition(':')[2]} )\" 2>/dev/null | grep -q kumod && echo \"    OK       {a}\" || "
+        f"{{ echo \"    DOWN     {a} - kumod is not listening\"; BAD=$((BAD+1)); }}" for a in (listens or []))
+    return PREAMBLE + f"""
+POLICY={POLICY_DIR}
+BAD=0; DIFF=0
+echo "==> KumoMTA"
+[ -x {KUMOD} ] && echo "    installed: $({KUMOD} --version 2>/dev/null | head -1)" || {{ echo "    NOT INSTALLED"; exit 3; }}
+echo "    service:   $(systemctl is-active kumomta 2>/dev/null)  (enabled: $(systemctl is-enabled kumomta 2>/dev/null))"
+
+echo "==> Policy files in $POLICY"
+while read -r P H; do
+  [ -z "$P" ] && continue
+  if [ ! -f "$P" ]; then echo "    MISSING  $P"; BAD=$((BAD+1)); continue; fi
+  S=$(stat -c '%s bytes, %y' "$P" | cut -d. -f1)
+  if [ "$(sha256sum "$P" | cut -d' ' -f1)" = "$H" ]; then echo "    OK       $P  ($S)"
+  else echo "    CHANGED  $P  ($S) - differs from the portal's saved config (Deploy to update)"; DIFF=$((DIFF+1)); fi
+done <<'EXPEOF'
+{exp_lines}
+EXPEOF
+
+echo "==> Keys and certificates"
+while IFS='|' read -r L P; do
+  [ -z "$P" ] && continue
+  if [ -s "$P" ]; then echo "    OK       $L: $P"; else echo "    MISSING  $L: $P"; BAD=$((BAD+1)); fi
+done <<'XEOF'
+{extra}
+XEOF
+[ -z {q(extra)} ] && echo "    (none configured)"
+
+echo "==> Sending IPs on this server"
+{ip_checks or 'echo "    (no enabled IPs)"'}
+
+echo "==> Listeners"
+{port_checks or 'echo "    (none)"'}
+
+echo "==> Validating live policy"
+VOUT=$(timeout 60 {KUMOD} --policy $POLICY/init.lua --user kumod --validate 2>&1); VRC=$?
+if [ "$VRC" -eq 0 ]; then echo "    VALID"; else echo "$VOUT" | grep -v 'fewer than 4 cores' | tail -15 | sed 's/^/    /'; echo "    INVALID"; BAD=$((BAD+1)); fi
+
+echo "==> Last backups"
+ls -1t /opt/kumomta/etc/policy-backups 2>/dev/null | head -3 | sed 's/^/    /' || echo "    none"
+echo
+if [ "$BAD" -gt 0 ]; then echo "RESULT: $BAD problem(s) found"; exit 2
+elif [ "$DIFF" -gt 0 ]; then echo "RESULT: config present and valid, but $DIFF file(s) differ from the portal - click Deploy to apply your latest changes"
+else echo "RESULT: CONFIG_OK - everything present, valid and matches the portal"; fi
+"""

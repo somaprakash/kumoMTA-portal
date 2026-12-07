@@ -304,5 +304,28 @@ class PoolHeaderRoutingTests(unittest.TestCase):
         self.assertNotIn('"/opt/kumomta/etc/policy/sources.toml"', lua)
 
 
+class OpsScriptTests(unittest.TestCase):
+    def _syntax(self, script):
+        import subprocess
+        r = subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_force_restart(self):
+        from kumoportal import scripts
+        sc = scripts.force_restart(["0.0.0.0:25", "0.0.0.0:587"])
+        self._syntax(sc)
+        for k in ("SIGKILL", "reset-failed", "policy-backups", "FORCE_RESTART_OK", "--no-block"):
+            self.assertIn(k, sc)
+
+    def test_config_check(self):
+        from kumoportal import scripts
+        sc = scripts.config_check({"/opt/kumomta/etc/policy/init.lua": "ab"}, ["0.0.0.0:25"], ["10.0.0.5"],
+                                  [("DKIM a|b.com", "/k/a.key")])
+        self._syntax(sc)
+        self.assertIn("DKIM a b.com|/k/a.key", sc)
+        self.assertIn("CONFIG_OK", sc)
+        self._syntax(scripts.config_check({}, [], [], []))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -2,7 +2,7 @@
 /* KumoPortal single-page UI - no build step, no external dependencies. */
 
 const $app = document.getElementById('app');
-const UI_VERSION = '1.4.0';
+const UI_VERSION = '1.4.1';
 let ME = null;
 const S = { server: null, cfg: null, saved: '', dirty: false, errors: '', ptr: {}, preview: null, showDiff: true, history: [] };
 
@@ -113,6 +113,7 @@ async function route() {
   }
   if (p[0] === 'server') return renderServer(+p[1], p[2] || 'overview');
   if (p[0] === 'live') return renderLive(+p[1] || 0);
+  if (p[0] === 'force' || p[0] === 'cfgcheck') return renderOp(p[0], +p[1] || 0);
   if (p[0] === 'jobs') return renderJobsPage();
   if (p[0] === 'settings') return renderSettings();
   return renderServers();
@@ -125,6 +126,8 @@ function layout(active, ...content) {
       h('div', { class: 'brand' }, h('span', { class: 'red' }, 'kumo'), h('span', { class: 'wht' }, 'MTA'), h('small', {}, 'KumoPortal control panel')),
       nav('#/servers', 'Servers', 'servers'),
       nav('#/live', 'Live monitor', 'live'),
+      nav('#/force', 'KUMO Force restart', 'force'),
+      nav('#/cfgcheck', 'Config check', 'cfgcheck'),
       nav('#/jobs', 'Job history', 'jobs'),
       nav('#/settings', 'Portal settings', 'settings'),
       h('div', { class: 'grow' }),
@@ -314,7 +317,7 @@ function openJob(jobId, onDone) {
       status.className = 'badge ' + (j.status === 'success' ? 'ok' : 'bad');
       status.textContent = `${j.status} (exit ${j.exit_code ?? '-'})`;
       if (cancel) cancel.remove();
-      if (onDone) onDone(j);
+      if (onDone) onDone(j, out.textContent);
     } catch (e) { setTimeout(poll, 2000); }
   };
   poll();
@@ -1471,6 +1474,58 @@ function tabConsole() {
       hist) : null);
 }
 
+
+// ------------------------------------------------- Force restart / Config check
+const OPS = {
+  force: {
+    title: 'KUMO Force restart', button: 'Force restart now', admin: true, endpoint: 'force-restart', cls: 'danger',
+    confirm: 'Force restart KumoMTA on this server? kumod is killed immediately (queued mail is safe in the spool) and started again.',
+    help: 'Use this when KumoMTA is stuck: "systemctl restart" hangs, the service shows failed / "start request repeated too quickly", or a deploy never finishes.',
+    steps: ['Stops a hung portal deploy and cancels stuck systemd jobs',
+      'Kills kumod hard (SIGKILL) - mail already accepted stays in the spool and is sent after the start',
+      'Clears the systemd failure counter (reset-failed)',
+      'Validates the live policy - if it is broken, restores the newest backup that validates',
+      'Starts kumomta and waits until it is listening on all SMTP ports'],
+  },
+  cfgcheck: {
+    title: 'Config check', button: 'Check config on server', admin: false, endpoint: 'config-check', cls: 'primary',
+    help: 'Read-only check - nothing is changed. Shows whether the KumoMTA config is present on the server and matches what is saved in the portal.',
+    steps: ['Policy files present (init.lua, sources, queues, DKIM, listener domains, shaping) and identical to the portal\'s saved config',
+      'DKIM keys and TLS certificate files exist',
+      'Every enabled sending IP is on the server\'s interface',
+      'kumod is listening on every SMTP port',
+      'Live policy passes kumod --validate'],
+  },
+};
+async function renderOp(kind, sid) {
+  const O = OPS[kind];
+  const servers = await act(() => api('GET', '/api/servers'));
+  if (!servers.length) { layout(kind, h('div', { class: 'card empty' }, 'Add a server first.')); return; }
+  if (!sid || !servers.some((x) => x.id === sid)) { location.hash = `#/${kind}/${servers[0].id}`; return; }
+  const out = h('div', {});
+  const run = async () => {
+    if (O.confirm && !confirm(O.confirm)) return;
+    const r = await act(() => api('POST', `/api/servers/${sid}/${O.endpoint}`, {}));
+    if (!r) return;
+    openJob(r.job_id, (j, txt) => {
+      const ok = kind === 'force' ? txt.includes('FORCE_RESTART_OK') : txt.includes('CONFIG_OK');
+      const warn = kind === 'cfgcheck' && j.status === 'success' && !ok;
+      out.replaceChildren(h('div', { class: ok ? 'notice' : (warn ? 'notice warn' : 'errors'), style: 'margin-top:12px' },
+        ok ? (kind === 'force' ? 'KumoMTA is running again.' : 'Config is present, valid and matches the portal.')
+          : warn ? 'Config is valid, but some files differ from the portal - open the server and Deploy to apply your latest changes.'
+            : (kind === 'force' ? 'Force restart did not bring KumoMTA up - see the job output.' : 'Problems found - see the job output.')));
+    });
+  };
+  layout(kind, h('div', { class: 'head' }, h('h1', {}, O.title)),
+    h('div', { class: 'card' },
+      h('div', { class: 'row' },
+        h('label', {}, 'Server ', h('select', { onchange: (e) => { location.hash = `#/${kind}/${e.target.value}`; } },
+          servers.map((x) => h('option', { value: x.id, selected: x.id === sid }, x.name)))),
+        (!O.admin || isAdmin()) ? h('button', { class: O.cls, onclick: run }, O.button) : h('span', { class: 'help' }, 'Admins only')),
+      h('p', { class: 'help' }, O.help),
+      h('ol', {}, O.steps.map((x) => h('li', {}, x))),
+      out));
+}
 
 // ------------------------------------------------------------ Live monitor
 // A separate, simple page: per-IP relayed / delayed / failed with auto refresh.

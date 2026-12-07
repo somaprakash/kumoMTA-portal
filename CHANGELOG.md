@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.4.1 — 2026-12-07
+
+- **KUMO Force restart** (left sidebar): for a stuck KumoMTA — stops a hung deploy, cancels stuck systemd jobs, kills kumod (spool is safe), reset-failed, validates the policy (restores the newest valid backup if broken), starts and waits until listening.
+- **Config check** (left sidebar, read-only): policy files present and matching the portal, DKIM keys / TLS cert present, sending IPs on the interface, kumod listening on every port, live policy validates.
+
 ## 1.4.0 — 2026-12-07
 
 - **Tenants removed.** Old tenant entries are dropped automatically on save. Pool selection: SMTP user's pool → `X-Tenant: <pool name>` header → default pool.

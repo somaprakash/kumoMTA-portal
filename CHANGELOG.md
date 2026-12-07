@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.4.3 — 2026-12-07
+
+- **Ports & IPs:** ports 25 and 587 are always listed (with an "Enable port" button when off); matrix shows every SMTP user even when login is off.
+- **Monitoring:** `kcli queue-summary` shown PMTA-style - "Ready queues / connections" table (Destination, Source IP, Protocol, Delivered (D), Temp failed (T), Connections (C), Queued (Q), totals), "Scheduled queues" table (recipient domain, pool, campaign, messages), legend with full names, raw output toggle.
+- **Privacy:** EHLO / rDNS columns removed from IP & Domain stats and the Live monitor.
+- **Domains:** new sidebar entry and renamed tab. Top card lists added domains with DKIM/DNS status and mail counts per From domain (date picker), flags domains sending without DKIM, and the "Add a new domain" form sits right below.
+
 ## 1.4.2 — 2026-12-07
 
 - **Ports & IPs card on the server overview:** every listener port, which addresses it listens on, who may send (SMTP users with STARTTLS + login / trusted relay hosts), TLS certificate type and firewall state.

@@ -2,7 +2,7 @@
 /* KumoPortal single-page UI - no build step, no external dependencies. */
 
 const $app = document.getElementById('app');
-const UI_VERSION = '1.4.2';
+const UI_VERSION = '1.4.3';
 let ME = null;
 const S = { server: null, cfg: null, saved: '', dirty: false, errors: '', ptr: {}, preview: null, showDiff: true, history: [] };
 
@@ -113,6 +113,11 @@ async function route() {
   }
   if (p[0] === 'server') return renderServer(+p[1], p[2] || 'overview');
   if (p[0] === 'live') return renderLive(+p[1] || 0);
+  if (p[0] === 'domains') {
+    const list = await act(() => api('GET', '/api/servers'));
+    if (!list || !list.length) { layout('domains', h('div', { class: 'card empty' }, 'Add a server first.')); return; }
+    location.replace(`#/server/${(S.server && S.server.id) || list[0].id}/dkim`); return;
+  }
   if (p[0] === 'force' || p[0] === 'cfgcheck') return renderOp(p[0], +p[1] || 0);
   if (p[0] === 'jobs') return renderJobsPage();
   if (p[0] === 'settings') return renderSettings();
@@ -126,6 +131,7 @@ function layout(active, ...content) {
       h('div', { class: 'brand' }, h('span', { class: 'red' }, 'kumo'), h('span', { class: 'wht' }, 'MTA'), h('small', {}, 'KumoPortal control panel')),
       nav('#/servers', 'Servers', 'servers'),
       nav('#/live', 'Live monitor', 'live'),
+      nav('#/domains', 'Domains', 'domains'),
       nav('#/force', 'KUMO Force restart', 'force'),
       nav('#/cfgcheck', 'Config check', 'cfgcheck'),
       nav('#/jobs', 'Job history', 'jobs'),
@@ -216,7 +222,7 @@ async function serverForm(existing) {
 
 // ------------------------------------------------------------ server pages
 const TABS = [
-  ['overview', 'Overview'], ['monitor', 'Monitor'], ['ips', 'IPs'], ['pools', 'Pools & Tenants'], ['smtpusers', 'SMTP Users'], ['dkim', 'Sending domains & DKIM'],
+  ['overview', 'Overview'], ['monitor', 'Monitor'], ['ips', 'IPs'], ['pools', 'Pools'], ['smtpusers', 'SMTP Users'], ['dkim', 'Domains'],
   ['domains', 'Bounce domains'], ['shaping', 'Traffic shaping'], ['settings', 'Listeners & settings'],
   ['deploy', 'Deploy'], ['console', 'Console'], ['jobs', 'Jobs'],
 ];
@@ -229,7 +235,7 @@ async function renderServer(id, tab) {
   S.tab = tab;
   const s = S.server;
   const st = s.last_status ? JSON.parse(s.last_status) : null;
-  layout('servers',
+  layout(tab === 'dkim' ? 'domains' : 'servers',
     h('div', { class: 'top' },
       h('a', { href: '#/servers', class: 'muted' }, 'Servers /'),
       h('h1', {}, s.name), statusBadge(st),
@@ -380,7 +386,15 @@ function portsCard() {
   c.smtp_listen.forEach((a) => rows.push({ addr: a, kind: 'relay' }));
   if (authOn) sa.listen.forEach((a) => { if (!rows.some((r) => r.addr === a)) rows.push({ addr: a, kind: 'auth' }); });
   const portOf = (a) => +a.split(':').pop();
+  // 25 and 587 are always listed, even when nothing listens there yet
+  [25, 587].forEach((p) => { if (!rows.some((r) => portOf(r.addr) === p)) rows.push({ addr: `0.0.0.0:${p}`, kind: 'off' }); });
+  rows.sort((a, b) => portOf(a.addr) - portOf(b.addr));
   const ports = [...new Set(rows.map((r) => portOf(r.addr)))];
+  const offPorts = new Set(rows.filter((r) => r.kind === 'off').map((r) => portOf(r.addr)));
+  const enablePort = (p) => {
+    if (p === 25) c.smtp_listen.push('0.0.0.0:25'); else { sa.listen.push(`0.0.0.0:${p}`); sa.enabled = true; }
+    markDirty(); renderTab(); toast(`Port ${p} added - click Save, then Deploy. Also run: ufw allow ${p}/tcp`);
+  };
   const R = S.portRes && S.portRes.sid === sid ? S.portRes : null;
   const tls = () => sa.tls_certificate ? h('span', { class: 'badge ok' }, "Let's Encrypt / own cert") : h('span', { class: 'badge warn' }, 'self-signed - clients must untick "verify"');
   const fw = (p) => { const st = R && R.ufw[p]; return !st ? '' : st === 'blocked' ? h('span', { class: 'badge bad', title: `ufw allow ${p}/tcp` }, 'firewall BLOCKED') : h('span', { class: 'badge ok' }, st === 'inactive' ? 'no firewall' : 'firewall open'); };
@@ -388,6 +402,7 @@ function portsCard() {
   const ipOf = (u) => poolIps(u.pool) || '—';
   const cell = (u, p) => {
     const r = R && R.cells[`${u.username}|${p}`];
+    if (offPorts.has(p)) return h('td', {}, h('span', { class: 'badge' }, 'port off'));
     if (!R) return h('td', { class: 'muted' }, '—');
     if (!r) return h('td', { class: 'muted', title: 'not listening on this IP' }, 'n/a');
     return h('td', { title: r.msg }, r.ok ? h('span', { class: 'badge ok' }, '✓ OK') : h('span', { class: 'badge bad' }, `✕ ${r.stage}`));
@@ -414,13 +429,17 @@ function portsCard() {
     h('p', { class: 'help' }, 'Every port below accepts the SMTP users with STARTTLS + AUTH PLAIN (username/password). Clients: host = the user\'s hostname or IP, Security = STARTTLS, auth on. "Test all ports" logs in as every user on every port from the server itself and checks relaying - no email is sent.'),
     h('table', { class: 'tbl' },
       h('thead', {}, h('tr', {}, h('th', {}, 'Port'), h('th', {}, 'Listens on'), h('th', {}, 'Who can send'), h('th', {}, 'TLS'), h('th', {}, 'Firewall'))),
-      h('tbody', {}, rows.map((r) => h('tr', {},
+      h('tbody', {}, rows.map((r) => r.kind === 'off' ? h('tr', {},
+        h('td', { class: 'mono' }, String(portOf(r.addr))), h('td', { class: 'muted' }, '—'),
+        h('td', {}, h('span', { class: 'badge' }, 'not enabled'), ' ',
+          isAdmin() ? h('button', { class: 'sm', onclick: () => enablePort(portOf(r.addr)) }, `Enable port ${portOf(r.addr)} for SMTP users`) : null),
+        h('td', {}), h('td', {})) : h('tr', {},
         h('td', { class: 'mono' }, String(portOf(r.addr))),
         h('td', { class: 'mono' }, r.addr.replace(/:\d+$/, '').replace(/^0\.0\.0\.0$/, 'all IPs (0.0.0.0)')),
-        h('td', {}, authOn ? 'SMTP users (STARTTLS + login)' : h('span', { class: 'muted' }, 'login off'),
+        h('td', {}, authOn ? 'SMTP users (STARTTLS + login)' : h('span', { class: 'badge warn' }, 'SMTP login is OFF - enable it in SMTP Users'),
           r.kind === 'relay' ? h('div', { class: 'help' }, `+ without login only from: ${(c.relay_hosts || []).join(', ') || 'nobody'}`) : null),
         h('td', {}, tls()), h('td', {}, fw(portOf(r.addr))))))),
-    authOn && users.length ? h('div', { style: 'margin-top:14px;overflow:auto' },
+    users.length ? h('div', { style: 'margin-top:14px;overflow:auto' },
       h('table', { class: 'tbl' },
         h('thead', {}, h('tr', {}, h('th', {}, 'SMTP user'), h('th', {}, 'IP'), h('th', {}, 'Hostname'), ports.map((p) => h('th', {}, `Port ${p}`)))),
         h('tbody', {}, users.map((u) => h('tr', {},
@@ -586,8 +605,11 @@ function monMonitoringView(m) {
     h('div', { class: 'grid', style: 'grid-template-columns:1fr 1fr' },
       h('div', {}, h('div', { class: 'small', style: 'font-weight:700;margin-bottom:4px' }, 'Server status (pmta show status):'),
         h('pre', { class: 'pconsole' }, mon ? mon.status : (m.loading ? 'Loading…' : ''))),
-      h('div', {}, h('div', { class: 'small', style: 'font-weight:700;margin-bottom:4px' }, 'Top queues - kcli queue-summary (pmta show topq):'),
-        h('pre', { class: 'pconsole' }, mon ? (mon.topq || '(empty)') : (m.loading ? 'Loading…' : '')))),
+      h('div', {}, h('div', { class: 'small', style: 'font-weight:700;margin-bottom:4px' }, 'Legend (pmta show topq):'),
+        h('table', { class: 'acct' }, h('tbody', {}, [['D', 'Delivered', 'messages delivered on this connection path'], ['T', 'Temp failed (deferred)', 'temporary failures, will retry'],
+          ['C', 'Connections', 'open SMTP connections right now'], ['Q', 'Queued (ready)', 'messages waiting to go out now']].map(([k, n, d]) =>
+          h('tr', {}, h('td', { class: 'mono', style: 'text-align:center;font-weight:700' }, k), h('td', {}, h('strong', {}, n)), h('td', { class: 'small muted' }, d))))))),
+    topqView(mon ? mon.topq : '', m),
     h('div', { class: 'ppanel', style: 'margin-top:14px' },
       h('div', { class: 'ph' }, h('span', {}, `Paused queues (${susp.length})`), h('button', { class: 'prov', onclick: monLoadStatus }, 'Refresh')),
       susp.length ? h('table', { class: 'acct' }, h('thead', {}, h('tr', {}, ['Domain', 'Campaign', 'Reason', 'Expires', ''].map((x) => h('th', {}, x)))),
@@ -600,6 +622,53 @@ function monMonitoringView(m) {
             monAction('resume');
           } }, 'RESUME') : null)))))
         : h('div', { class: 'pb muted' }, 'Nothing is paused.')));
+}
+
+// kcli queue-summary -> two PMTA-like tables
+function parseTopq(text) {
+  const ready = [], sched = [];
+  let mode = '';
+  const num = (x) => +String(x || '0').replace(/[,_]/g, '') || 0;
+  String(text || '').split('\n').forEach((line) => {
+    const l = line.trim();
+    if (!l) return;
+    if (/^SITE\s+SOURCE/i.test(l)) { mode = 'ready'; return; }
+    if (/^SCHEDULED\s+QUEUE/i.test(l)) { mode = 'sched'; return; }
+    const f = l.split(/\s+/);
+    if (mode === 'ready' && f.length >= 7) ready.push({ site: f[0], source: f[1], proto: f[2], d: num(f[3]), t: num(f[4]), c: num(f[5]), q: num(f[6]) });
+    else if (mode === 'sched' && f.length >= 2) {
+      const name = f.slice(0, -1).join(' '); let rest = name, campaign = '', pool = '', domain = name;
+      const ci = rest.indexOf(':'); if (ci > 0 && ci < rest.indexOf('@')) { campaign = rest.slice(0, ci); rest = rest.slice(ci + 1); }
+      const ai = rest.lastIndexOf('@'); if (ai >= 0) { pool = rest.slice(0, ai); domain = rest.slice(ai + 1); } else domain = rest;
+      sched.push({ name, campaign, pool: pool.replace(/^__pool__/, ''), domain: domain.split('!')[0], count: num(f[f.length - 1]) });
+    }
+  });
+  return { ready, sched };
+}
+function topqView(text, m) {
+  const { ready, sched } = parseTopq(text);
+  const ipOf = Object.fromEntries(S.cfg.sources.map((x) => [x.name, x.source_address]));
+  const tot = (arr, k) => arr.reduce((a, x) => a + x[k], 0);
+  const num = (v, cls) => h('td', { class: cls || '', style: 'text-align:right' }, v);
+  m.showRaw = m.showRaw || false;
+  return h('div', {},
+    h('div', { class: 'ppanel', style: 'margin-top:14px' },
+      h('div', { class: 'ph' }, h('span', {}, `Ready queues / connections (${ready.length})`),
+        h('button', { class: 'prov', onclick: () => { m.showRaw = !m.showRaw; renderTab(); } }, m.showRaw ? 'Hide raw' : 'Raw output')),
+      ready.length ? h('div', { class: 'tw' }, h('table', { class: 'acct' },
+        h('thead', {}, h('tr', {}, ['Destination (MX site)', 'Source IP', 'Protocol', 'Delivered (D)', 'Temp failed (T)', 'Connections (C)', 'Queued (Q)'].map((x) => h('th', {}, x)))),
+        h('tbody', {}, ready.map((r) => h('tr', {},
+          h('td', { class: 'small', style: 'word-break:break-all' }, r.site), h('td', { class: 'mono' }, ipOf[r.source] || r.source), h('td', { class: 'small' }, r.proto),
+          num(r.d, 'st-relayed'), num(r.t, 'st-delayed'), num(r.c), num(r.q))),
+          h('tr', { style: 'font-weight:700' }, h('td', {}, 'Total'), h('td', {}), h('td', {}), num(tot(ready, 'd')), num(tot(ready, 't')), num(tot(ready, 'c')), num(tot(ready, 'q'))))))
+        : h('div', { class: 'pb muted' }, text ? 'No active connections.' : (m.loading ? 'Loading…' : 'Click Refresh.'))),
+    h('div', { class: 'ppanel', style: 'margin-top:14px' },
+      h('div', { class: 'ph' }, h('span', {}, `Scheduled queues - waiting for retry (${sched.length}, ${tot(sched, 'count')} messages)`)),
+      sched.length ? h('table', { class: 'acct' },
+        h('thead', {}, h('tr', {}, ['Recipient domain', 'Pool', 'Campaign', 'Messages'].map((x) => h('th', {}, x)))),
+        h('tbody', {}, sched.map((r) => h('tr', { title: r.name }, h('td', {}, r.domain), h('td', {}, r.pool || '(default)'), h('td', {}, r.campaign || '—'), num(r.count)))))
+        : h('div', { class: 'pb muted' }, 'Nothing waiting for retry.')),
+    m.showRaw ? h('pre', { class: 'pconsole', style: 'margin-top:10px' }, text || '(empty)') : null);
 }
 
 function monStatsView(m) {
@@ -618,8 +687,6 @@ function monStatsView(m) {
     const src = srcByName[name];
     return h('tr', {},
       h('td', { class: 'mono' }, src ? src.source_address : name), h('td', {}, src ? src.name : '(not in portal)'),
-      h('td', { class: 'small' }, src ? src.ehlo_domain || '—' : ''),
-      h('td', {}, src ? (src.ptr ? h('span', { class: 'badge ' + (src.fcrdns ? 'ok' : 'bad') }, src.fcrdns ? 'rDNS ok' : 'rDNS fail') : h('span', { class: 'badge' }, 'unchecked')) : ''),
       h('td', { class: 'st-relayed', style: 'text-align:right' }, c.relayed || 0), h('td', { class: 'st-delayed', style: 'text-align:right' }, c.delayed || 0),
       h('td', { class: 'st-failed', style: 'text-align:right' }, c.failed || 0),
       h('td', { style: 'text-align:right' }, (c.relayed || 0) + (c.delayed || 0) + (c.failed || 0)),
@@ -636,7 +703,7 @@ function monStatsView(m) {
   };
   return h('div', {},
     h('div', { class: 'ppanel' }, h('div', { class: 'ph' }, h('span', {}, `Mails per IP - ${d.date}`), h('span', { class: 'muted small', style: 'font-weight:400' }, 'counts for the whole day (filters do not apply)')),
-      h('div', { class: 'tw' }, h('table', { class: 'acct' }, h('thead', {}, h('tr', {}, ['IP', 'Name', 'EHLO', 'rDNS', 'Delivered', 'Deferred', 'Failed', 'Total', '', 'Rate'].map((x) => h('th', {}, x)))),
+      h('div', { class: 'tw' }, h('table', { class: 'acct' }, h('thead', {}, h('tr', {}, ['IP', 'Name', 'Delivered', 'Deferred', 'Failed', 'Total', '', 'Rate'].map((x) => h('th', {}, x)))),
         h('tbody', {}, ipRows)))),
     h('div', { class: 'grid', style: 'grid-template-columns:1fr 1fr' },
       domTable(d.by_sender_domain || {}, 'Your sending domains (From)', true),
@@ -1280,27 +1347,73 @@ function dnsRecord(d) {
   const parts = val.match(/.{1,250}/g); // TXT strings are limited to 255 chars each
   return `${d.selector}._domainkey.${d.domain}. IN TXT ( ${parts.map((x) => `"${x}"`).join(' ')} )`;
 }
+// Domains overview: how many domains are added, and how much mail each one sent (from the delivery log)
+function domainSummary(g) {
+  const c = S.cfg, sid = S.server.id;
+  const D = S.domStats && S.domStats.sid === sid ? S.domStats : (S.domStats = { sid, date: today(), data: null, loading: false, err: '' });
+  const load = async () => {
+    D.loading = true; renderTab();
+    try { D.data = await api('GET', `/api/servers/${sid}/maillog?${new URLSearchParams({ date: D.date, limit: 1, tz: tzOffset() })}`); D.err = ''; }
+    catch (e) { D.err = e.message; }
+    D.loading = false; renderTab();
+  };
+  if (!D.data && !D.loading && !D.err) setTimeout(load, 0);
+  const stats = (D.data && D.data.by_sender_domain) || {};
+  const added = new Set(c.dkim.map((d) => d.domain.toLowerCase()));
+  const extra = Object.keys(stats).filter((d) => d && !added.has(d.toLowerCase()));
+  const sum = (x) => (x.relayed || 0) + (x.delayed || 0) + (x.failed || 0);
+  const rate = (x) => { const t = (x.relayed || 0) + (x.failed || 0); return t ? Math.round((100 * (x.relayed || 0)) / t) + '%' : '—'; };
+  const dns = (d) => { const r = (S.dns || {})[d]; if (!r || r.error) return h('span', { class: 'muted small' }, 'not checked');
+    const b = (ok, t) => h('span', { class: 'badge ' + (ok ? 'ok' : 'bad'), style: 'margin-right:3px' }, t);
+    return [b(r.spf && r.spf.ok, 'SPF'), b(r.dkim && r.dkim.published && r.dkim.matches, 'DKIM'), b(r.dmarc && r.dmarc.ok, 'DMARC')]; };
+  const row = (d, isAdded, sel) => { const x = stats[d] || stats[d.toLowerCase()] || {};
+    return h('tr', {},
+      h('td', {}, h('strong', {}, d)), h('td', {}, isAdded ? h('span', { class: 'badge ok' }, `DKIM ${sel}`) : h('span', { class: 'badge warn' }, 'not added - not signed')),
+      h('td', {}, isAdded ? dns(d) : ''),
+      h('td', { style: 'text-align:right' }, x.received || 0), h('td', { class: 'st-relayed', style: 'text-align:right' }, x.relayed || 0),
+      h('td', { class: 'st-delayed', style: 'text-align:right' }, x.delayed || 0), h('td', { class: 'st-failed', style: 'text-align:right' }, x.failed || 0),
+      h('td', { style: 'text-align:right' }, rate(x)),
+      h('td', {}, isAdded ? h('button', { class: 'sm', onclick: () => checkDns(d) }, 'Check DNS')
+        : isAdmin() ? h('button', { class: 'sm', onclick: () => { g.domain = d; const el = document.getElementById('newdom'); if (el) { el.value = d; el.scrollIntoView({ block: 'center' }); el.focus(); } } }, 'Add') : null)); };
+  const totalAll = Object.values(stats).reduce((a, x) => a + sum(x), 0);
+  return h('div', { class: 'card' },
+    h('div', { class: 'row', style: 'margin-bottom:10px' },
+      h('h2', { style: 'margin:0;flex:1' }, `Domains - ${c.dkim.length} added`),
+      h('input', { type: 'date', value: D.date, max: today(), onchange: (e) => { D.date = e.target.value || today(); D.data = null; load(); } }),
+      h('button', { onclick: load }, D.loading ? 'Loading…' : 'Refresh'),
+      c.dkim.length ? h('button', { onclick: async () => { for (const d of c.dkim) await checkDns(d.domain, true); renderTab(); } }, 'Check DNS for all') : null),
+    D.err ? h('div', { class: 'errors' }, D.err) : null,
+    h('div', { class: 'tw' }, h('table', { class: 'acct' },
+      h('thead', {}, h('tr', {}, ['Domain', 'Status', 'DNS', 'Received', 'Delivered', 'Deferred', 'Failed', 'Rate', ''].map((x) => h('th', {}, x)))),
+      h('tbody', {}, c.dkim.map((d) => row(d.domain, true, d.selector)), extra.map((d) => row(d, false)),
+        !c.dkim.length && !extra.length ? h('tr', {}, h('td', { colspan: 9, class: 'muted' }, 'No domains yet - add one below.')) : null))),
+    h('p', { class: 'help' }, `Mail counts are for ${D.date} by the From domain (${totalAll} messages in total). "not added" = mail was sent from that domain without a DKIM key - add it below.`));
+}
+
 function tabDkim() {
   const c = S.cfg;
   const now = new Date();
   const g = { domain: '', selector: `s${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}`, algo: 'sha256', bits: 2048, overwrite: false };
   return h('div', {},
-    isAdmin() ? h('div', { class: 'card' }, h('h2', {}, 'Generate a DKIM key on the server'),
-      h('p', { class: 'help' }, 'Creates the private key at /opt/kumomta/etc/dkim/<domain>/<selector>.key (owned by kumod) and records the public key here so you can publish the DNS TXT record. Then deploy to start signing.'),
+    domainSummary(g),
+    isAdmin() ? h('div', { class: 'card' }, h('h2', {}, 'Add a new domain'),
+      h('p', { class: 'help' }, 'Type the domain and click Add domain: a DKIM key is created on the server at /opt/kumomta/etc/dkim/<domain>/<selector>.key (owned by kumod) and records the public key here so you can publish the DNS TXT record. Then publish DNS (SPF / DKIM / DMARC) and Deploy to start signing.'),
       h('div', { class: 'form' },
-        field('Domain', h('input', { placeholder: 'example.com', oninput: (e) => { g.domain = e.target.value.trim(); } })),
+        field('Domain', h('input', { id: 'newdom', placeholder: 'example.com', value: g.domain, oninput: (e) => { g.domain = e.target.value.trim(); } })),
         field('Selector', h('input', { value: g.selector, oninput: (e) => { g.selector = e.target.value.trim(); } })),
         field('Algorithm', h('select', { onchange: (e) => { g.algo = e.target.value; } }, h('option', { value: 'sha256' }, 'RSA-SHA256'), h('option', { value: 'ed25519' }, 'Ed25519'))),
         field('RSA key size', h('select', { onchange: (e) => { g.bits = +e.target.value; } }, [2048, 1024, 4096].map((b) => h('option', { value: b }, b))))),
       h('div', { class: 'row', style: 'margin-top:12px' }, chkLocal(g, 'overwrite', 'Overwrite existing key (rotation)'),
         h('button', { class: 'primary', onclick: () => {
+          g.domain = (document.getElementById('newdom') || {}).value?.trim() || g.domain;
+          if (!g.domain) { toast('Type the domain first.', true); return; }
           if (S.dirty) { toast('Save your config changes first.', true); return; }
           act(() => api('POST', `/api/servers/${S.server.id}/dkim/generate`, g)).then((r) => openJob(r.job_id, async () => {
             setCfg(await api('GET', `/api/servers/${S.server.id}/config`)); renderTab();
           }));
-        } }, 'Generate key'))) : null,
+        } }, 'Add domain'))) : null,
     h('div', { class: 'card' },
-      h('div', { class: 'row', style: 'margin-bottom:10px' }, h('h2', { style: 'margin:0;flex:1' }, `Sending domains (${c.dkim.length})`),
+      h('div', { class: 'row', style: 'margin-bottom:10px' }, h('h2', { style: 'margin:0;flex:1' }, `DNS records & keys (${c.dkim.length})`),
         c.dkim.length ? h('button', { onclick: async () => { for (const d of c.dkim) await checkDns(d.domain, true); renderTab(); } }, 'Check DNS for all') : null,
         isAdmin() ? h('button', { onclick: () => { c.dkim.push({ domain: '', selector: 'default', algo: 'sha256', public_key: '' }); markDirty(); renderTab(); } }, '+ Add existing key') : null),
       c.dkim.length ? c.dkim.map((d, i) => h('div', { class: 'pool', style: 'margin-bottom:10px' },
@@ -1659,9 +1772,9 @@ function liveBody(L) {
       h('div', { class: 'stat' }, h('span', {}, 'Delivery rate'), h('b', {}, rate(t)))),
     h('div', { class: 'ppanel' }, h('div', { class: 'ph' }, h('span', {}, 'Per IP')),
       h('div', { class: 'tw' }, h('table', { class: 'acct' },
-        h('thead', {}, h('tr', {}, ['IP', 'Hostname (EHLO)', 'Relayed', 'Delayed', 'Failed', 'Total', '', 'Rate'].map((x) => h('th', {}, x)))),
+        h('thead', {}, h('tr', {}, ['IP', 'Name', 'Relayed', 'Delayed', 'Failed', 'Total', '', 'Rate'].map((x) => h('th', {}, x)))),
         h('tbody', {}, ipRows.map(({ n, c, src }) => h('tr', {},
-          h('td', { class: 'mono' }, src ? src.source_address : n), h('td', { class: 'small' }, src ? src.ehlo_domain || '—' : '(not in portal)'),
+          h('td', { class: 'mono' }, src ? src.source_address : n), h('td', { class: 'small' }, src ? src.name : '(not in portal)'),
           h('td', { class: 'st-relayed', style: 'text-align:right' }, c.relayed || 0), h('td', { class: 'st-delayed', style: 'text-align:right' }, c.delayed || 0),
           h('td', { class: 'st-failed', style: 'text-align:right' }, c.failed || 0),
           h('td', { style: 'text-align:right' }, (c.relayed || 0) + (c.delayed || 0) + (c.failed || 0)),

@@ -1,0 +1,13 @@
+[package]
+name = "kumoagent"
+version = "0.1.0"
+edition = "2021"
+description = "Privileged job runner for the KumoPortal PHP backend (std only, no crates)"
+license = "Apache-2.0"
+
+[dependencies]
+
+[profile.release]
+opt-level = "s"
+strip = true
+lto = true

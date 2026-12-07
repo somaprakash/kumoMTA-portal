@@ -1,0 +1,19 @@
+{
+ "custom_init_lua": "-- mine\nprint('x')  \n\n",
+ "sources": [
+  {
+   "name": "a",
+   "source_address": "203.0.113.10"
+  }
+ ],
+ "pools": [
+  {
+   "name": "p",
+   "members": [
+    {
+     "source": "a"
+    }
+   ]
+  }
+ ]
+}

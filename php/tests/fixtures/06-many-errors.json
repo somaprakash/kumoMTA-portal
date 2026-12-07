@@ -1,0 +1,120 @@
+{
+ "hostname": "bad host",
+ "smtp_listen": [
+  "0.0.0.0:25",
+  "203.0.113.10:25",
+  "nope"
+ ],
+ "http_listen": "x",
+ "relay_hosts": [
+  "10.0.0.0/33",
+  "1.2.3.4"
+ ],
+ "tenant_header": "Bad Header",
+ "dkim_headers": [
+  "From",
+  "bad header"
+ ],
+ "queue_defaults": {
+  "max_age": "!!",
+  "other": "1 day"
+ },
+ "sources": [
+  {
+   "name": "-bad",
+   "source_address": "999.1.1.1",
+   "ehlo_domain": "x",
+   "ehlo_mode": "weird"
+  },
+  {
+   "name": "a",
+   "source_address": "203.0.113.10"
+  },
+  {
+   "name": "a",
+   "source_address": "203.0.113.11"
+  }
+ ],
+ "pools": [
+  {
+   "name": "p",
+   "members": [
+    {
+     "source": "zz",
+     "weight": 0
+    },
+    {
+     "source": "a",
+     "weight": "x"
+    }
+   ]
+  },
+  {
+   "name": "p",
+   "members": []
+  }
+ ],
+ "default_pool": "nope",
+ "dkim": [
+  {
+   "domain": "example.com",
+   "selector": "s",
+   "algo": "md5"
+  },
+  {
+   "domain": "example.com",
+   "selector": "bad sel"
+  }
+ ],
+ "listener_domains": [
+  {
+   "domain": "-"
+  }
+ ],
+ "shaping": [
+  {
+   "domain": "bad dom",
+   "source": "zz",
+   "settings": {
+    "foo": 1,
+    "connection_limit": "ten",
+    "max_message_rate": "fast",
+    "idle_timeout": "!",
+    "enable_tls": "Maybe"
+   }
+  },
+  {
+   "domain": "default"
+  },
+  {
+   "domain": "default"
+  }
+ ],
+ "smtp_auth": {
+  "enabled": true,
+  "listen": [
+   "0.0.0.0:25",
+   "0.0.0.0:587",
+   "bad"
+  ],
+  "tls_certificate": "relative/path"
+ },
+ "smtp_users": [
+  {
+   "username": "bad user!",
+   "password": "short",
+   "pool": "nope"
+  },
+  {
+   "username": "u1",
+   "password": "longenough1",
+   "pool": "p"
+  },
+  {
+   "username": "u1",
+   "salt": "s",
+   "hash": "h",
+   "pool": "p"
+  }
+ ]
+}

@@ -24,7 +24,7 @@ from .secretbox import SecretBox
 from .store import Store, hash_password, verify_password
 
 STATIC_DIR = os.path.join(os.path.dirname(__file__), "static")
-VERSION = "1.4.1"
+VERSION = "1.4.2"
 EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
 HOST_RE = re.compile(r"^[A-Za-z0-9.:_-]{1,253}$")
 USER_RE = re.compile(r"^[a-z_][a-z0-9_.-]{0,31}$")
@@ -671,6 +671,44 @@ class Portal:
             jid = self.jobs.submit(s, "force-restart", "KUMO force restart", scripts.force_restart(listens),
                                    user["username"], timeout=300)
             self.store.audit(user["username"], "force_restart", {"server": s["name"]})
+            return {"job_id": jid}
+
+        @r("POST", S + "/port-check", role="admin")
+        def port_check(req, user, sid):
+            s = self._server(sid)
+            try:
+                cfg = generator.normalize(s["config"])
+            except generator.ConfigError as e:
+                raise HttpError(400, "Saved config is invalid:\n" + str(e))
+            listens, _ = self._listens(cfg)
+            if not listens:
+                raise HttpError(400, "No SMTP listeners configured")
+            src_ip = {x["name"]: x["source_address"] for x in cfg["sources"]}
+            stored = {x.get("username"): x for x in s["config"].get("smtp_users", [])}
+            tests, ports = [], []
+            for addr in listens:
+                host, _, port = addr.rpartition(":")
+                host, port = host.strip("[]"), int(port)
+                if port not in ports:
+                    ports.append(port)
+                for u in cfg["smtp_users"]:
+                    if not u["enabled"]:
+                        continue
+                    pool = next((p for p in cfg["pools"] if p["name"] == u["pool"]), None)
+                    ips = [src_ip.get(m["source"]) for m in (pool or {}).get("members", [])]
+                    ip = ips[0] if len(ips) == 1 and ips[0] else "127.0.0.1"
+                    if host not in ("", "0.0.0.0", "::") and host != ip:
+                        continue  # this listener is bound to another address
+                    pw = self.box.decrypt(stored.get(u["username"], {}).get("pw_enc", ""))
+                    tests.append({"user": u["username"], "ip": ip if host in ("", "0.0.0.0", "::") else host,
+                                  "port": port, "pw": pw})
+            if not tests:
+                raise HttpError(400, "No enabled SMTP users to test - create users first")
+            dom = (cfg["hostname"].split(".", 1)[-1] if cfg["hostname"].count(".") >= 2 else cfg["hostname"]) or "example.com"
+            jid = self.jobs.submit(s, "port-check", f"Port check ({len(tests)} tests)",
+                                   scripts.port_check(tests, ports, f"port-check@{dom}"), user["username"],
+                                   timeout=300, stored_script="(redacted: contains SMTP passwords)")
+            self.store.audit(user["username"], "port_check", {"server": s["name"]})
             return {"job_id": jid}
 
         @r("POST", S + "/config-check")

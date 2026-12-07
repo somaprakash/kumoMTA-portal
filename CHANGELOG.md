@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.4.2 — 2026-12-07
+
+- **Ports & IPs card on the server overview:** every listener port, which addresses it listens on, who may send (SMTP users with STARTTLS + login / trusted relay hosts), TLS certificate type and firewall state.
+- **Test all ports:** from the server itself, logs in as every SMTP user on every port (STARTTLS -> AUTH PLAIN -> MAIL/RCPT -> RSET, nothing is sent), shows an IP x port matrix, and warns if any IP relays without login.
+
 ## 1.4.1 — 2026-12-07
 
 - **KUMO Force restart** (left sidebar): for a stuck KumoMTA — stops a hung deploy, cancels stuck systemd jobs, kills kumod (spool is safe), reset-failed, validates the policy (restores the newest valid backup if broken), starts and waits until listening.

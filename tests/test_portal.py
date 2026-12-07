@@ -326,6 +326,13 @@ class OpsScriptTests(unittest.TestCase):
         self.assertIn("CONFIG_OK", sc)
         self._syntax(scripts.config_check({}, [], [], []))
 
+    def test_port_check(self):
+        from kumoportal import scripts
+        sc = scripts.port_check([{"user": "u", "ip": "1.2.3.4", "port": 25, "pw": "secretpw"}], [25], "a@b.com")
+        self._syntax(sc)
+        self.assertNotIn("secretpw", sc)  # passwords travel base64 inside the args, never as plain text
+        self.assertIn("PORT_CHECK_DONE", sc)
+
 
 if __name__ == "__main__":
     unittest.main()

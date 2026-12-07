@@ -664,3 +664,90 @@ if [ "$BAD" -gt 0 ]; then echo "RESULT: $BAD problem(s) found"; exit 2
 elif [ "$DIFF" -gt 0 ]; then echo "RESULT: config present and valid, but $DIFF file(s) differ from the portal - click Deploy to apply your latest changes"
 else echo "RESULT: CONFIG_OK - everything present, valid and matches the portal"; fi
 """
+
+
+def port_check(tests, ports, sender):
+    """For every SMTP user (IP) x listener port, from the server itself:
+    connect -> EHLO -> STARTTLS -> AUTH PLAIN -> MAIL FROM / RCPT TO an outside address -> RSET.
+    No message is sent (DATA is never issued). Also checks that WITHOUT login relaying is refused
+    (open-relay guard) and whether ufw allows each port.
+    tests: [{"user","ip","port","pw"}] (pw None = not stored). Prints one 'PM {json}' line per cell."""
+    import json
+    args = base64.b64encode(json.dumps({"tests": tests, "ports": ports, "from": sender}).encode()).decode()
+    return f"""set -u
+command -v python3 >/dev/null || {{ echo "python3 is needed on the server for this test"; exit 2; }}
+KP_ARGS={q(args)} python3 - <<'PY'
+import base64, json, os, smtplib, ssl, subprocess
+a = json.loads(base64.b64decode(os.environ["KP_ARGS"]))
+ctx = ssl.create_default_context(); ctx.check_hostname = False; ctx.verify_mode = ssl.CERT_NONE
+RCPT = "kumoportal-port-check@gmail.com"
+
+def out(kind, **kw):
+    print(kind, json.dumps(kw), flush=True)
+
+# firewall
+try:
+    st = subprocess.run(["ufw", "status"], capture_output=True, text=True, timeout=10).stdout
+except Exception:
+    st = ""
+for p in a["ports"]:
+    if not st or "inactive" in st:
+        state = "inactive"
+    else:
+        allowed = any(l.split()[0] in (f"{{p}}", f"{{p}}/tcp") and "ALLOW" in l for l in st.splitlines() if l.strip())
+        state = "allow" if allowed else "blocked"
+    out("UFW", port=p, state=state)
+    print(f"==> firewall port {{p}}: {{state}}")
+
+def session(ip, port, user=None, pw=None):
+    s = smtplib.SMTP(ip, port, timeout=12)
+    try:
+        s.ehlo("kumoportal-portcheck")
+        if user is None:
+            s.mail(a["from"]); c, m = s.rcpt(RCPT); s.rset()
+            return ("open-relay", f"{{c}} {{m.decode(errors='replace')}}") if c < 300 else ("ok", f"refused without login ({{c}})")
+        if not s.has_extn("starttls"):
+            return "starttls", "STARTTLS not offered"
+        s.starttls(context=ctx); s.ehlo("kumoportal-portcheck")
+        if "plain" not in s.esmtp_features.get("auth", "").lower():
+            return "auth", "AUTH PLAIN not offered after STARTTLS"
+        try:
+            s.login(user, pw)
+        except smtplib.SMTPAuthenticationError as e:
+            return "auth", f"login rejected {{e.smtp_code}} {{e.smtp_error.decode(errors='replace')}}"
+        c, m = s.mail(a["from"])
+        if c >= 300:
+            return "mail", f"MAIL FROM {{c}} {{m.decode(errors='replace')}}"
+        c, m = s.rcpt(RCPT)
+        s.rset()
+        if c >= 300:
+            return "relay", f"RCPT {{c}} {{m.decode(errors='replace')}}"
+        return "ok", "STARTTLS + login + relay OK"
+    finally:
+        try: s.quit()
+        except Exception: pass
+
+done = set()
+for t in a["tests"]:
+    key = (t["ip"], t["port"])
+    if key not in done:
+        done.add(key)
+        try:
+            stage, msg = session(t["ip"], t["port"])
+        except Exception as e:
+            stage, msg = "connect", str(e)
+        out("NOAUTH", ip=t["ip"], port=t["port"], stage=stage, msg=msg)
+    if not t.get("pw"):
+        out("PM", user=t["user"], ip=t["ip"], port=t["port"], ok=False, stage="password",
+            msg="password not stored in the portal - Reset this user to test it")
+        print(f"    {{t['user']:<22}} {{t['ip']}}:{{t['port']:<5}} SKIP  no stored password")
+        continue
+    try:
+        stage, msg = session(t["ip"], t["port"], t["user"], t["pw"])
+    except Exception as e:
+        stage, msg = "connect", str(e) or e.__class__.__name__
+    out("PM", user=t["user"], ip=t["ip"], port=t["port"], ok=stage == "ok", stage=stage, msg=msg)
+    print(f"    {{t['user']:<22}} {{t['ip']}}:{{t['port']:<5}} {{'OK  ' if stage == 'ok' else 'FAIL'}}  {{msg}}")
+print("PORT_CHECK_DONE")
+PY
+"""

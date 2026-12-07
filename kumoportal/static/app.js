@@ -2,7 +2,7 @@
 /* KumoPortal single-page UI - no build step, no external dependencies. */
 
 const $app = document.getElementById('app');
-const UI_VERSION = '1.4.1';
+const UI_VERSION = '1.4.2';
 let ME = null;
 const S = { server: null, cfg: null, saved: '', dirty: false, errors: '', ptr: {}, preview: null, showDiff: true, history: [] };
 
@@ -347,6 +347,7 @@ function tabOverview() {
           h('div', {}, 'Pools'), h('div', {}, c.pools.map((p) => p.name).join(', ') || '—'),
           h('div', {}, 'DKIM domains'), h('div', {}, c.dkim.map((d) => d.domain).join(', ') || '—'),
           h('div', {}, 'TSA automation'), h('div', {}, c.tsa_enabled ? 'on' : 'off')))),
+    portsCard(),
     h('div', { class: 'card' }, h('h2', {}, 'Service control'),
       h('div', { class: 'row' },
         ['status', 'start', 'restart', 'stop', 'queue_summary', 'logs'].map((a) =>
@@ -370,6 +371,65 @@ function tabOverview() {
             h('option', { value: '' }, '(default pool)'),
             c.pools.map((p) => h('option', { value: 'p:' + p.name }, `pool ${p.name} - ${poolIps(p.name)}`))))),
         h('button', { style: 'margin-top:12px', onclick: () => act(() => api('POST', `/api/servers/${s.id}/test-send`, ts)).then((r) => openJob(r.job_id)) }, 'Send test'))) : null);
+}
+// Ports & IPs: which port accepts what, and a live STARTTLS+login+relay test per IP x port
+function portsCard() {
+  const c = S.cfg, sa = c.smtp_auth, sid = S.server.id;
+  const authOn = sa.enabled && c.smtp_users.some((u) => u.enabled) && !(c.custom_init_lua || '').trim();
+  const rows = [];
+  c.smtp_listen.forEach((a) => rows.push({ addr: a, kind: 'relay' }));
+  if (authOn) sa.listen.forEach((a) => { if (!rows.some((r) => r.addr === a)) rows.push({ addr: a, kind: 'auth' }); });
+  const portOf = (a) => +a.split(':').pop();
+  const ports = [...new Set(rows.map((r) => portOf(r.addr)))];
+  const R = S.portRes && S.portRes.sid === sid ? S.portRes : null;
+  const tls = () => sa.tls_certificate ? h('span', { class: 'badge ok' }, "Let's Encrypt / own cert") : h('span', { class: 'badge warn' }, 'self-signed - clients must untick "verify"');
+  const fw = (p) => { const st = R && R.ufw[p]; return !st ? '' : st === 'blocked' ? h('span', { class: 'badge bad', title: `ufw allow ${p}/tcp` }, 'firewall BLOCKED') : h('span', { class: 'badge ok' }, st === 'inactive' ? 'no firewall' : 'firewall open'); };
+  const users = c.smtp_users.filter((u) => u.enabled);
+  const ipOf = (u) => poolIps(u.pool) || '—';
+  const cell = (u, p) => {
+    const r = R && R.cells[`${u.username}|${p}`];
+    if (!R) return h('td', { class: 'muted' }, '—');
+    if (!r) return h('td', { class: 'muted', title: 'not listening on this IP' }, 'n/a');
+    return h('td', { title: r.msg }, r.ok ? h('span', { class: 'badge ok' }, '✓ OK') : h('span', { class: 'badge bad' }, `✕ ${r.stage}`));
+  };
+  const run = async () => {
+    const r = await act(() => api('POST', `/api/servers/${sid}/port-check`, {}));
+    if (!r) return;
+    openJob(r.job_id, (j, txt) => {
+      const res = { sid, cells: {}, ufw: {}, noauth: {}, at: new Date() };
+      txt.split('\n').forEach((l) => {
+        const m = l.match(/^(PM|UFW|NOAUTH) (\{.*\})$/); if (!m) return;
+        const o = JSON.parse(m[2]);
+        if (m[1] === 'PM') res.cells[`${o.user}|${o.port}`] = o;
+        else if (m[1] === 'UFW') res.ufw[o.port] = o.state;
+        else res.noauth[`${o.ip}|${o.port}`] = o;
+      });
+      S.portRes = res; renderTab();
+    });
+  };
+  const openRelay = R ? Object.values(R.noauth).filter((x) => x.stage === 'open-relay') : [];
+  return h('div', { class: 'card' },
+    h('div', { class: 'row', style: 'justify-content:space-between' }, h('h2', {}, 'Ports & IPs'),
+      isAdmin() ? h('button', { class: 'primary', onclick: run }, 'Test all ports') : null),
+    h('p', { class: 'help' }, 'Every port below accepts the SMTP users with STARTTLS + AUTH PLAIN (username/password). Clients: host = the user\'s hostname or IP, Security = STARTTLS, auth on. "Test all ports" logs in as every user on every port from the server itself and checks relaying - no email is sent.'),
+    h('table', { class: 'tbl' },
+      h('thead', {}, h('tr', {}, h('th', {}, 'Port'), h('th', {}, 'Listens on'), h('th', {}, 'Who can send'), h('th', {}, 'TLS'), h('th', {}, 'Firewall'))),
+      h('tbody', {}, rows.map((r) => h('tr', {},
+        h('td', { class: 'mono' }, String(portOf(r.addr))),
+        h('td', { class: 'mono' }, r.addr.replace(/:\d+$/, '').replace(/^0\.0\.0\.0$/, 'all IPs (0.0.0.0)')),
+        h('td', {}, authOn ? 'SMTP users (STARTTLS + login)' : h('span', { class: 'muted' }, 'login off'),
+          r.kind === 'relay' ? h('div', { class: 'help' }, `+ without login only from: ${(c.relay_hosts || []).join(', ') || 'nobody'}`) : null),
+        h('td', {}, tls()), h('td', {}, fw(portOf(r.addr))))))),
+    authOn && users.length ? h('div', { style: 'margin-top:14px;overflow:auto' },
+      h('table', { class: 'tbl' },
+        h('thead', {}, h('tr', {}, h('th', {}, 'SMTP user'), h('th', {}, 'IP'), h('th', {}, 'Hostname'), ports.map((p) => h('th', {}, `Port ${p}`)))),
+        h('tbody', {}, users.map((u) => h('tr', {},
+          h('td', { class: 'mono' }, u.username), h('td', { class: 'mono' }, ipOf(u)), h('td', { class: 'mono' }, userHost(u) || c.hostname || '—'),
+          ports.map((p) => cell(u, p)))))),
+      R ? h('p', { class: 'help' }, `Tested ${R.at.toLocaleTimeString()}. Hover a cell for details.`) : null)
+      : h('p', { class: 'muted' }, 'No SMTP users yet - create them in the SMTP Users tab.'),
+    openRelay.length ? h('div', { class: 'errors', style: 'margin-top:10px' },
+      `Warning: relaying WITHOUT login is allowed on ${openRelay.map((x) => x.ip + ':' + x.port).join(', ')}. Remove that IP from "relay hosts" unless it is intended.`) : null);
 }
 function chkLocal(o, k, label) {
   return h('label', { class: 'chk' }, h('input', { type: 'checkbox', checked: o[k], onchange: (e) => { o[k] = e.target.checked; } }), label);

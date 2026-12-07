@@ -2,7 +2,7 @@
 /* KumoPortal single-page UI - no build step, no external dependencies. */
 
 const $app = document.getElementById('app');
-const UI_VERSION = '1.3.0';
+const UI_VERSION = '1.4.0';
 let ME = null;
 const S = { server: null, cfg: null, saved: '', dirty: false, errors: '', ptr: {}, preview: null, showDiff: true, history: [] };
 
@@ -92,6 +92,7 @@ window.addEventListener('hashchange', route);
 window.addEventListener('beforeunload', (e) => { if (S.dirty) { e.preventDefault(); e.returnValue = ''; } });
 
 async function route() {
+  if (S.liveTimer) { clearInterval(S.liveTimer); S.liveTimer = null; }
   if (!ME) {
     try {
       const me = await api('GET', '/api/me');
@@ -111,6 +112,7 @@ async function route() {
     S.server = null; S.cfg = null; S.dirty = false; S.preview = null; S.ptr = {}; S.mon = null; savebar();
   }
   if (p[0] === 'server') return renderServer(+p[1], p[2] || 'overview');
+  if (p[0] === 'live') return renderLive(+p[1] || 0);
   if (p[0] === 'jobs') return renderJobsPage();
   if (p[0] === 'settings') return renderSettings();
   return renderServers();
@@ -122,6 +124,7 @@ function layout(active, ...content) {
     h('nav', { class: 'side' },
       h('div', { class: 'brand' }, h('span', { class: 'red' }, 'kumo'), h('span', { class: 'wht' }, 'MTA'), h('small', {}, 'KumoPortal control panel')),
       nav('#/servers', 'Servers', 'servers'),
+      nav('#/live', 'Live monitor', 'live'),
       nav('#/jobs', 'Job history', 'jobs'),
       nav('#/settings', 'Portal settings', 'settings'),
       h('div', { class: 'grow' }),
@@ -339,7 +342,6 @@ function tabOverview() {
           h('div', {}, 'SMTP listeners'), h('div', { class: 'mono' }, c.smtp_listen.join(', ')),
           h('div', {}, 'Sending IPs'), h('div', {}, `${c.sources.filter((x) => x.enabled).length} enabled / ${c.sources.length}`),
           h('div', {}, 'Pools'), h('div', {}, c.pools.map((p) => p.name).join(', ') || '—'),
-          h('div', {}, 'Tenants'), h('div', {}, c.tenants.map((t) => `${t.name}→${t.pool}`).join(', ') || '—'),
           h('div', {}, 'DKIM domains'), h('div', {}, c.dkim.map((d) => d.domain).join(', ') || '—'),
           h('div', {}, 'TSA automation'), h('div', {}, c.tsa_enabled ? 'on' : 'off')))),
     h('div', { class: 'card' }, h('h2', {}, 'Service control'),
@@ -361,10 +363,9 @@ function tabOverview() {
         h('div', { class: 'form' },
           field('From', h('input', { placeholder: 'test@yourdomain.com', oninput: (e) => { ts.from = e.target.value; } })),
           field('To', h('input', { placeholder: 'you@gmail.com', oninput: (e) => { ts.to = e.target.value; } })),
-          field('Send from', h('select', { onchange: (e) => { const [k, v] = e.target.value.split(':'); ts.tenant = k === 't' ? v : ''; ts.pool = k === 'p' ? v : ''; } },
+          field('Send from', h('select', { onchange: (e) => { ts.pool = e.target.value.replace(/^p:/, ''); } },
             h('option', { value: '' }, '(default pool)'),
-            c.pools.map((p) => h('option', { value: 'p:' + p.name }, `pool ${p.name} - ${poolIps(p.name)}`)),
-            c.tenants.map((t) => h('option', { value: 't:' + t.name }, `tenant ${t.name} → ${t.pool}`))))),
+            c.pools.map((p) => h('option', { value: 'p:' + p.name }, `pool ${p.name} - ${poolIps(p.name)}`))))),
         h('button', { style: 'margin-top:12px', onclick: () => act(() => api('POST', `/api/servers/${s.id}/test-send`, ts)).then((r) => openJob(r.job_id)) }, 'Send test'))) : null);
 }
 function chkLocal(o, k, label) {
@@ -377,6 +378,7 @@ async function runAction(name) {
 
 
 // ------------------------------------------------- Monitor (PowerMTA style)
+const tzOffset = () => -new Date().getTimezoneOffset();  // minutes east of UTC (IST = 330)
 const today = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 function maskEmail(e) {
   const [u, d] = String(e || '').split('@');
@@ -393,7 +395,7 @@ async function monLoadLog() {
   const m = monState();
   m.loading = true; renderTab();
   try {
-    const qs = new URLSearchParams({ date: m.date, find: m.find, provider: m.provider, limit: 500 });
+    const qs = new URLSearchParams({ date: m.date, find: m.find, provider: m.provider, limit: 500, tz: tzOffset() });
     m.data = await api('GET', `/api/servers/${S.server.id}/maillog?${qs}`);
   } catch (e) { toast(e.message, true); m.data = m.data || null; }
   m.loading = false; renderTab();
@@ -447,11 +449,11 @@ function tabMonitor() {
       h('span', { class: 'badge' }, `Scope: ${m.date}${m.provider ? ` [${m.provider}]` : ''}${m.find ? ` “${m.find}”` : ''}`)),
     h('div', { class: 'pb row', style: 'justify-content:space-between' },
       h('div', { class: 'row' }, h('strong', { class: 'muted' }, 'Queue:'),
-        h('select', { onchange: (e) => { m.kind = e.target.value; } }, ['domain', 'tenant', 'campaign'].map((k) => h('option', { value: k, selected: m.kind === k }, k))),
+        h('select', { onchange: (e) => { m.kind = e.target.value; } }, ['domain', 'campaign'].map((k) => h('option', { value: k, selected: m.kind === k }, k))),
         h('input', { value: m.target, placeholder: 'e.g. yahoo.com  or  *  for all', style: 'width:210px', oninput: (e) => { m.target = e.target.value; } })),
       h('div', { class: 'row' },
         h('strong', { class: 'muted' }, 'Date:'),
-        h('input', { type: 'date', value: m.date, onchange: (e) => { m.date = e.target.value; } }),
+        h('input', { type: 'date', value: m.date, max: today(), onchange: (e) => { if (e.target.value) { m.date = e.target.value; monLoadLog(); } } }),
         h('input', { placeholder: 'search email / IP / text', value: m.find, style: 'width:190px',
           oninput: (e) => { m.find = e.target.value; }, onkeydown: (e) => { if (e.key === 'Enter') monLoadLog(); } }),
         h('button', { class: 'prov', onclick: () => (m.view === 'monitoring' ? monLoadStatus() : monLoadLog()) }, m.loading ? 'Loading…' : 'Load'),
@@ -488,7 +490,7 @@ function monDashboardView(m) {
     h('div', { class: 'ppanel' },
       h('div', { class: 'ph' }, h('span', {}, `Accounting log - ${rows.length} newest records`),
         h('span', { class: 'row', style: 'gap:12px;font-weight:400' },
-          h('label', { class: 'chk' }, h('input', { type: 'checkbox', checked: m.mask, onchange: (e) => { m.mask = e.target.checked; renderTab(); } }), 'mask recipient'),
+          h('span', { class: 'badge' }, 'recipients masked'),
           h('label', { class: 'chk' }, h('input', { type: 'checkbox', checked: m.showReceived, onchange: (e) => { m.showReceived = e.target.checked; renderTab(); } }), 'show received'),
           h('span', { class: 'muted small' }, `${d.files} log files, ${d.scanned} records scanned`))),
       rows.length ? h('div', { class: 'acct-wrap' }, h('table', { class: 'acct' },
@@ -496,7 +498,7 @@ function monDashboardView(m) {
         h('tbody', {}, rows.map((r) => h('tr', { title: `id ${r.id}  pool ${r.pool}  site ${r.site}` },
           h('td', { style: 'text-align:center;white-space:nowrap' }, h('strong', {}, r.ts.slice(0, 10)), ' ', r.ts.slice(11)),
           h('td', { class: 'mono', style: 'text-align:center' }, r.ip || '—'),
-          h('td', {}, r.from), h('td', {}, m.mask ? maskEmail(r.to) : r.to),
+          h('td', {}, r.from), h('td', {}, r.to),
           h('td', { style: 'text-align:center' }, h('span', { class: 'st-' + r.action }, r.action)),
           h('td', { class: 'small' }, r.report))))))
         : h('div', { class: 'pb empty' }, 'No records for this date / filter.')));
@@ -509,9 +511,9 @@ function monMonitoringView(m) {
   return h('div', {},
     bounces.length ? h('div', { class: 'ppanel', style: 'border-color:#c82333' },
       h('div', { class: 'ph', style: 'background:#fee2e2;color:#7f1d1d' }, h('span', {}, `⚠ Active delete / bounce rules (${bounces.length}) - matching mail, including NEW mail, is being bounced`)),
-      h('table', { class: 'acct' }, h('thead', {}, h('tr', {}, ['Domain', 'Tenant', 'Campaign', 'Reason', 'Expires', ''].map((x) => h('th', {}, x)))),
+      h('table', { class: 'acct' }, h('thead', {}, h('tr', {}, ['Domain', 'Campaign', 'Reason', 'Expires', ''].map((x) => h('th', {}, x)))),
         h('tbody', {}, bounces.map((x) => h('tr', {},
-          h('td', {}, x.domain || '*'), h('td', {}, x.tenant || '*'), h('td', {}, x.campaign || '*'), h('td', {}, x.reason || ''),
+          h('td', {}, x.domain || '*'), h('td', {}, x.campaign || '*'), h('td', {}, x.reason || ''),
           h('td', { class: 'small' }, x.expires || x.duration || ''),
           h('td', {}, isAdmin() ? h('button', { class: 'pbtn blue', onclick: async () => {
             try { const r = await api('POST', `/api/servers/${S.server.id}/queue-action`, { action: 'cancel_bounce', target: x.id }); m.cmdres = r.output; }
@@ -525,13 +527,13 @@ function monMonitoringView(m) {
         h('pre', { class: 'pconsole' }, mon ? (mon.topq || '(empty)') : (m.loading ? 'Loading…' : '')))),
     h('div', { class: 'ppanel', style: 'margin-top:14px' },
       h('div', { class: 'ph' }, h('span', {}, `Paused queues (${susp.length})`), h('button', { class: 'prov', onclick: monLoadStatus }, 'Refresh')),
-      susp.length ? h('table', { class: 'acct' }, h('thead', {}, h('tr', {}, ['Domain', 'Tenant', 'Campaign', 'Reason', 'Expires', ''].map((x) => h('th', {}, x)))),
+      susp.length ? h('table', { class: 'acct' }, h('thead', {}, h('tr', {}, ['Domain', 'Campaign', 'Reason', 'Expires', ''].map((x) => h('th', {}, x)))),
         h('tbody', {}, susp.map((x) => h('tr', {},
-          h('td', {}, x.domain || '*'), h('td', {}, x.tenant || '*'), h('td', {}, x.campaign || '*'), h('td', {}, x.reason || ''),
+          h('td', {}, x.domain || '*'), h('td', {}, x.campaign || '*'), h('td', {}, x.reason || ''),
           h('td', { class: 'small' }, x.expires || x.duration || ''),
           h('td', {}, isAdmin() ? h('button', { class: 'pbtn blue', onclick: () => {
-            m.kind = x.domain ? 'domain' : x.tenant ? 'tenant' : 'campaign';
-            m.target = x.domain || x.tenant || x.campaign || '*';
+            m.kind = x.domain ? 'domain' : 'campaign';
+            m.target = x.domain || x.campaign || '*';
             monAction('resume');
           } }, 'RESUME') : null)))))
         : h('div', { class: 'pb muted' }, 'Nothing is paused.')));
@@ -601,6 +603,7 @@ function tabIps() {
       h('div', { class: 'mono' }, src.ptr || 'no PTR record'),
       h('span', { class: 'badge ' + (src.fcrdns ? 'ok' : 'bad') }, src.fcrdns ? 'FCrDNS ok' : 'FCrDNS fail'), ' ',
       src.ehlo_domain && src.ptr && src.ehlo_domain !== src.ptr ? h('span', { class: 'badge warn', title: 'EHLO differs from PTR' }, 'EHLO≠PTR') : null,
+      src.ehlo_domain && S.cfg.sources.filter((x) => x.ehlo_domain === src.ehlo_domain).length > 1 ? h('span', { class: 'badge bad', title: 'Several IPs use the same hostname' }, 'same hostname as another IP') : null,
       h('div', { class: 'small muted' }, 'checked ' + fmt(src.rdns_checked)),
     ] : h('span', { class: 'muted' }, 'not checked');
     return h('tr', {},
@@ -629,6 +632,7 @@ function tabIps() {
         h('button', { onclick: () => { c.sources.push({ name: '', source_address: '', ehlo_domain: '', ehlo_mode: 'auto', enabled: true, note: '' }); markDirty(); renderTab(); } }, '+ Add IP'),
         h('button', { onclick: discoverIps }, 'Discover IPs on server'),
         h('button', { onclick: bulkAdd }, 'Bulk add'),
+        h('button', { onclick: () => uniqueHostnamesDialog() }, 'Assign unique hostnames…'),
         h('button', { class: 'primary', onclick: () => detectRdns() }, 'Detect rDNS & save'),
       ] : null),
     h('p', { class: 'help' }, 'Each IP is a KumoMTA egress source (PowerMTA virtual-mta). EHLO “Auto” takes the hostname from the IP’s PTR (rDNS) record when forward-confirmed (FCrDNS); typing in the EHLO box switches that IP to “Manual”. New IPs from Discover / Bulk add are checked and saved automatically.'),
@@ -651,7 +655,6 @@ async function detectRdns(onlyIps) {
     src.ptr = r.ptr; src.fcrdns = r.fcrdns; src.rdns_checked = r.checked;
     if (r.fcrdns) ok++;
     if (src.ehlo_mode !== 'manual' && r.ptr && r.fcrdns && src.ehlo_domain !== r.ptr) { src.ehlo_domain = r.ptr; changed++; }
-    if (src.ehlo_mode !== 'manual' && !src.ehlo_domain && S.cfg.hostname) src.ehlo_domain = S.cfg.hostname;
   }
   markDirty();
   toast(`rDNS: ${ok}/${list.length} forward-confirmed, ${changed} EHLO updated. Saving…`);
@@ -705,7 +708,6 @@ function bulkAdd() {
 // ---------------------------------------------------------------- Pools tab
 function renamePool(oldName, newName) {
   if (!oldName || oldName === newName) return;
-  S.cfg.tenants.forEach((t) => { if (t.pool === oldName) t.pool = newName; });
   S.cfg.smtp_users.forEach((u) => { if (u.pool === oldName) u.pool = newName; });
   if (S.cfg.default_pool === oldName) S.cfg.default_pool = newName;
 }
@@ -724,7 +726,7 @@ function tabPools() {
         isAdmin() ? h('button', { class: 'sm danger', onclick: () => {
           if (!confirm(`Delete pool ${p.name}?`)) return;
           if (c.smtp_users.some((u) => u.pool === p.name)) { toast(`SMTP users still send through ${p.name} - move them first.`, true); return; }
-          c.pools.splice(i, 1); c.tenants = c.tenants.filter((t) => t.pool !== p.name);
+          c.pools.splice(i, 1);
           if (c.default_pool === p.name) c.default_pool = '';
           markDirty(); renderTab();
         } }, 'Delete pool') : null),
@@ -750,17 +752,12 @@ function tabPools() {
       c.pools.length ? h('div', { class: 'grid' }, pools) : h('div', { class: 'empty' }, 'No pools yet.'),
       h('div', { class: 'row', style: 'margin-top:14px' }, h('strong', {}, 'Default pool'),
         sel(c, 'default_pool', [['', '(none - send from the server’s default IP)'], ...poolOpts]),
-        h('span', { class: 'small muted' }, 'used when a message has no tenant header'))),
-    h('div', { class: 'card' },
-      h('div', { class: 'row', style: 'margin-bottom:10px' }, h('h2', { style: 'margin:0;flex:1' }, 'Tenants'),
-        isAdmin() ? h('button', { disabled: !c.pools.length, onclick: () => { c.tenants.push({ name: '', pool: c.pools[0].name }); markDirty(); renderTab(); } }, '+ Add tenant') : null),
-      h('p', { class: 'help' }, ['Route mail to a pool with a header, like PowerMTA’s x-virtual-mta. A message carrying ',
-        h('code', {}, `${c.tenant_header || 'X-Tenant'}: <tenant>`), ' is sent through that tenant’s pool.']),
-      c.tenants.length ? h('table', {}, h('thead', {}, h('tr', {}, ['Tenant name', 'Pool', ''].map((x) => h('th', {}, x)))),
-        h('tbody', {}, c.tenants.map((t, i) => h('tr', {},
-          h('td', {}, inp(t, 'name', { ph: 'customer-a' })), h('td', {}, sel(t, 'pool', poolOpts)),
-          h('td', { style: 'width:40px' }, isAdmin() ? h('button', { class: 'sm danger', onclick: () => { c.tenants.splice(i, 1); markDirty(); renderTab(); } }, '✕') : null)))))
-        : h('div', { class: 'empty' }, 'No tenants.')));
+        h('span', { class: 'small muted' }, 'used when no SMTP user or pool header picks a pool'))),
+    h('div', { class: 'card' }, h('h2', {}, 'How a message picks its pool'),
+      h('table', {}, h('tbody', {},
+        h('tr', {}, h('td', { style: 'width:34%' }, h('strong', {}, '1. SMTP user login')), h('td', {}, 'The user’s own pool (per-IP users: their IP). Set in SMTP Users.')),
+        h('tr', {}, h('td', {}, h('strong', {}, '2. Pool header')), h('td', {}, ['Header ', h('code', {}, `${c.tenant_header || 'X-Tenant'}: <pool name>`), ' (works with or without login; for logins only if “Header override” is ticked).'])),
+        h('tr', {}, h('td', {}, h('strong', {}, '3. Default pool')), h('td', {}, 'Everything else.'))))));
 }
 
 
@@ -793,7 +790,7 @@ $mail->Password   = 'the-password';${sa.tls_certificate ? '' : `
 $mail->SMTPOptions = ['ssl' => ['verify_peer' => false, 'verify_peer_name' => false, 'allow_self_signed' => true]];`}
 $mail->setFrom('news@yourdomain.com', 'Your Brand');
 $mail->addAddress('someone@example.com');
-// Optional: send this message through another pool or tenant
+// Optional: send this message through another pool (needs "Header override" on this user)
 // $mail->addCustomHeader('${c.tenant_header || 'X-Tenant'}', 'bulk');
 $mail->Subject = 'Hello';
 $mail->Body    = 'Sent through KumoMTA';
@@ -875,7 +872,7 @@ $mail->send();`;
         } }, '+ Add user') : null),
       !c.pools.length ? h('p', { class: 'errors' }, 'Create an IP pool first (Pools & Tenants tab).') : null,
       h('p', { class: 'help' }, ['Like an ESP dashboard: use 👁 Show / Copy or Credentials to see a user’s login at any time, and Test to log in, send a test mail and see whether Gmail / Yahoo accepted it. KumoMTA itself only receives salted hashes; the portal keeps an encrypted copy so you can view it. ',
-        'With “Header override” ticked, a user can send a single message through another pool by adding ', h('code', {}, `${c.tenant_header || 'X-Tenant'}: <tenant or pool name>`), '; otherwise the user is locked to its pool.']),
+        'With “Header override” ticked, a user can send a single message through another pool by adding ', h('code', {}, `${c.tenant_header || 'X-Tenant'}: <pool name>`), '; otherwise the user is locked to its pool.']),
       c.smtp_users.length ? h('div', { class: 'tw' }, h('table', {},
         h('thead', {}, h('tr', {}, ['On', 'Username', 'Password', 'Sends through pool / IP', 'Header override', 'Note', 'Actions'].map((x) => h('th', {}, x)))),
         h('tbody', {}, rows))) : h('div', { class: 'empty' }, 'No SMTP users yet.')),
@@ -886,9 +883,8 @@ $mail->send();`;
         field('Password', h('input', { type: 'password', oninput: (e) => { test.password = e.target.value; } })),
         field('From (optional)', h('input', { placeholder: 'test@yourdomain.com', oninput: (e) => { test.from = e.target.value; } })),
         field('To (optional)', h('input', { placeholder: 'empty = test login only', oninput: (e) => { test.to = e.target.value; } })),
-        field('Override pool/tenant (optional)', h('select', { onchange: (e) => { test.tenant = e.target.value; } },
+        field('Override pool (optional)', h('select', { onchange: (e) => { test.tenant = e.target.value; } },
           h('option', { value: '' }, '(user’s own pool)'),
-          c.tenants.map((t) => h('option', { value: t.name }, `tenant ${t.name}`)),
           c.pools.map((p) => h('option', { value: p.name }, `pool ${p.name}`))))),
       h('button', { style: 'margin-top:12px', onclick: () => act(() => api('POST', `/api/servers/${sid}/smtp-test`, test)).then((r) => openJob(r.job_id)) }, 'Run test')) : null,
     h('div', { class: 'card' },
@@ -943,19 +939,78 @@ async function resetAllMissing() {
 async function deployNow() {
   if (S.dirty) { toast('Save config first.', true); return; }
   try {
-    const r = await api('POST', `/api/servers/${S.server.id}/deploy`, { validate: true, restart: true, note: 'SMTP passwords changed' });
+    const r = await api('POST', `/api/servers/${S.server.id}/deploy`, { validate: true, restart: 'auto', note: 'SMTP passwords changed' });
     openJob(r.job_id, (j) => { if (j.status === 'success') { S.deployNeeded = false; S.preview = null; toast('Deployed. Now use Test on a user.'); renderTab(); } });
   } catch (e) { toast(e.message, true); }
 }
-function smtpConn() {
+function smtpConn(u) {
   const c = S.cfg;
   const listen = c.smtp_auth.listen[0] || '0.0.0.0:587';
   const port = listen.split(':').pop();
-  return { host: c.hostname || S.server.host || 'your-server', port };
+  return { host: (u && userHost(u)) || c.hostname || S.server.host || 'your-server', port };
+}
+// Hostname of the IP a user sends from (single-IP pools), so every per-IP login has its own host name
+function userHost(u) {
+  const p = S.cfg.pools.find((x) => x.name === u.pool);
+  if (!p || p.members.length !== 1) return '';
+  const src = S.cfg.sources.find((x) => x.name === p.members[0].source);
+  return (src && src.ehlo_domain) || '';
+}
+function baseDomain() {
+  const hn = S.cfg.hostname || (S.cfg.dkim[0] && S.cfg.dkim[0].domain) || 'example.com';
+  const parts = hn.split('.');
+  return parts.length > 2 ? parts.slice(1).join('.') : hn;
+}
+function hostFromPattern(pattern, src, n) {
+  const ip = src.source_address;
+  return pattern.replace(/\{n\}/g, String(n)).replace(/\{ip\}/g, ip.replace(/[.:]+/g, '-')).replace(/\{last\}/g, ip.split(/[.:]/).pop()).toLowerCase();
+}
+// Give every enabled IP its own hostname (EHLO) and show the DNS records to create
+function uniqueHostnamesDialog(after) {
+  const c = S.cfg;
+  const ips = c.sources.filter((x) => x.enabled && x.source_address);
+  const o = { pattern: `mta{n}.${baseDomain()}`, onlyDup: true };
+  const preview = h('div', {});
+  const plan = () => {
+    const seen = {};
+    c.sources.forEach((x) => { if (x.ehlo_domain) seen[x.ehlo_domain] = (seen[x.ehlo_domain] || 0) + 1; });
+    return ips.map((src, i) => {
+      const keep = o.onlyDup && src.ehlo_domain && seen[src.ehlo_domain] === 1 && src.ehlo_domain !== c.hostname;
+      return { src, host: keep ? src.ehlo_domain : hostFromPattern(o.pattern, src, i + 1), keep };
+    });
+  };
+  const draw = () => preview.replaceChildren(h('table', {}, h('thead', {}, h('tr', {}, ['IP', 'Current', 'New hostname'].map((x) => h('th', {}, x)))),
+    h('tbody', {}, plan().map((r) => h('tr', {}, h('td', { class: 'mono' }, r.src.source_address), h('td', { class: 'small' }, r.src.ehlo_domain || '—'),
+      h('td', { class: 'mono' }, r.keep ? h('span', { class: 'muted' }, `${r.host} (kept)`) : r.host))))));
+  draw();
+  const dlg = modal('Give each IP its own hostname', h('div', {},
+    h('p', { class: 'help' }, 'Each sending IP gets a unique hostname, used as its EHLO name and as the SMTP host of its per-IP login. Tokens: {n} = 1, 2, 3…  {last} = last number of the IP  {ip} = 203-0-113-11.'),
+    h('div', { class: 'form' }, field('Pattern', h('input', { value: o.pattern, oninput: (e) => { o.pattern = e.target.value.trim(); draw(); } }))),
+    h('p', {}, h('label', { class: 'chk' }, h('input', { type: 'checkbox', checked: o.onlyDup, onchange: (e) => { o.onlyDup = e.target.checked; draw(); } }), 'Keep hostnames that are already unique')),
+    preview),
+  h('button', { class: 'primary', onclick: () => {
+    if (!/^[a-z0-9{}.-]+$/i.test(o.pattern) || !o.pattern.includes('.')) { toast('Pattern must look like mta{n}.yourdomain.com', true); return; }
+    const p = plan();
+    if (new Set(p.map((r) => r.host)).size !== p.length) { toast('The pattern gives duplicate names - use {n}, {last} or {ip}', true); return; }
+    p.forEach((r) => { r.src.ehlo_domain = r.host; r.src.ehlo_mode = 'manual'; });
+    markDirty(); dlg.close(); renderTab();
+    dnsRecordsDialog(p);
+    if (after) after();
+  } }, 'Apply'));
+}
+function dnsRecordsDialog(plan) {
+  const a = plan.map((r) => `${r.host}.  A  ${r.src.source_address}`).join('\n');
+  const ptr = plan.map((r) => `${r.src.source_address}  ->  ${r.host}`).join('\n');
+  modal('DNS records to create for the new hostnames', h('div', {},
+    h('p', { class: 'help' }, '1) Add these A records at your domain’s DNS. 2) Ask your hosting/IP provider to set the PTR (rDNS) records. 3) Save + Deploy here. 4) When DNS is live: IPs → Detect rDNS, and SMTP Users → Get certificate (it includes every hostname that already resolves).'),
+    h('div', { class: 'row', style: 'margin:6px 0' }, h('strong', {}, 'A records'), h('button', { class: 'sm', onclick: () => navigator.clipboard.writeText(a).then(() => toast('Copied')) }, 'Copy')),
+    h('pre', { class: 'code' }, a),
+    h('div', { class: 'row', style: 'margin:10px 0 6px' }, h('strong', {}, 'PTR (rDNS) - at your hosting provider'), h('button', { class: 'sm', onclick: () => navigator.clipboard.writeText(ptr).then(() => toast('Copied')) }, 'Copy')),
+    h('pre', { class: 'code' }, ptr)));
 }
 async function credentialsDialog(u) {
   const pw = u.pw_stored ? await revealPassword(u.username) : null;
-  const { host, port } = smtpConn();
+  const { host, port } = smtpConn(u);
   const selfSigned = !S.cfg.smtp_auth.tls_certificate;
   const rows = [['SMTP host', host], ['Port', port], ['Encryption', 'STARTTLS'], ['Auth type', 'PLAIN'],
     ['Username', u.username], ['Password', pw || '(not viewable - click Reset)'], ['Sends from IP', poolIps(u.pool) || u.pool]];
@@ -997,7 +1052,7 @@ function testUserDialog(u) {
     let baseline = '';
     if (t.send) {
       try {
-        const qs = new URLSearchParams({ date: today(), find: t.to, limit: 5 });
+        const qs = new URLSearchParams({ date: today(), find: t.to, limit: 5, tz: tzOffset() });
         const d0 = await api('GET', `/api/servers/${S.server.id}/maillog?${qs}`);
         baseline = d0.rows.length ? d0.rows[0].ts : '';
       } catch (e) { /* log not readable yet - fine */ }
@@ -1017,7 +1072,7 @@ function testUserDialog(u) {
 async function watchDelivery(to, baseline, box, n) {
   if (!document.body.contains(box)) return;
   try {
-    const qs = new URLSearchParams({ date: today(), find: to, limit: 20 });
+    const qs = new URLSearchParams({ date: today(), find: to, limit: 20, tz: tzOffset() });
     const d = await api('GET', `/api/servers/${S.server.id}/maillog?${qs}`);
     const fresh = d.rows.filter((x) => x.ts > baseline && x.action !== 'received');
     const final = fresh.find((x) => x.action === 'relayed' || x.action === 'failed');
@@ -1047,13 +1102,14 @@ function poolIps(poolName) {
 }
 function perIpWizard() {
   const c = S.cfg;
-  const o = { prefix: 'ip', lock: true };
+  const o = { prefix: 'ip', lock: true, hostnames: true };
   const ips = c.sources.filter((x) => x.enabled && x.source_address);
   const dlg = modal('Create one SMTP user per IP', h('div', {},
     h('p', { class: 'help' }, `For each of the ${ips.length} enabled IPs this creates a pool containing only that IP and an SMTP login that sends through it. Your app (e.g. PHPMailer with credentials from MySQL) then picks the IP simply by logging in with that IP's user. IPs that already have such a user are skipped.`),
     h('div', { class: 'form' },
       field('Username prefix', h('input', { value: o.prefix, oninput: (e) => { o.prefix = e.target.value.trim(); } }), 'user = prefix-203-0-113-10')),
-    h('p', {}, chkLocal(o, 'lock', 'Lock each user to its IP (ignore the X-Tenant header) - recommended'))),
+    h('p', {}, chkLocal(o, 'lock', 'Lock each user to its IP (ignore the pool header) - recommended')),
+    h('p', {}, chkLocal(o, 'hostnames', 'Give each IP its own hostname (mta1, mta2, …) - recommended'))),
   h('button', { class: 'primary', onclick: () => {
     if (!/^[A-Za-z0-9._-]{0,40}$/.test(o.prefix)) { toast('Prefix: letters, digits, . _ -', true); return; }
     const created = [];
@@ -1079,7 +1135,10 @@ function perIpWizard() {
     dlg.close();
     markDirty(); renderTab();
     toast(`Created ${created.length} user(s)${skipped ? `, skipped ${skipped} IP(s) that already have one` : ''}.`);
-    if (created.length) exportCreds(created);
+    if (created.length) {
+      const dupes = c.sources.filter((x) => x.enabled && (!x.ehlo_domain || x.ehlo_domain === c.hostname || c.sources.filter((y) => y.ehlo_domain === x.ehlo_domain).length > 1));
+      if (o.hostnames && dupes.length) uniqueHostnamesDialog(() => exportCreds(created)); else exportCreds(created);
+    }
   } }, 'Create users'));
 }
 
@@ -1087,8 +1146,8 @@ function sqlStr(v) { return "'" + String(v).replace(/\\/g, '\\\\').replace(/'/g,
 function exportCreds(users) {
   const c = S.cfg;
   const port = (c.smtp_auth.listen[0] || '0.0.0.0:587').split(':').pop();
-  const o = { host: c.hostname || S.server.host || '', table: 'smtp_servers' };
-  const rows = () => users.map((u) => ({ host: o.host, port, user: u.username, pass: u.password, ip: poolIps(u.pool), pool: u.pool }));
+  const o = { host: c.hostname || S.server.host || '', table: 'smtp_servers', perIp: true };
+  const rows = () => users.map((u) => ({ host: (o.perIp && userHost(u)) || o.host, port, user: u.username, pass: u.password, ip: poolIps(u.pool), pool: u.pool }));
   const csv = () => ['smtp_host,smtp_port,smtp_user,smtp_pass,smtp_secure,auth_type,source_ip,pool',
     ...rows().map((r) => [r.host, r.port, r.user, r.pass, 'tls', 'PLAIN', r.ip, r.pool].join(','))].join('\n');
   const sql = () => {
@@ -1138,7 +1197,8 @@ $mail->SMTPOptions = ['ssl' => ['verify_peer' => false, 'verify_peer_name' => fa
   const dlg = modal(`SMTP credentials (${users.length})`, h('div', {},
     h('div', { class: 'cmdres' }, 'Save, then Deploy so KumoMTA accepts these logins. You can view them again any time with 👁 Show or Credentials in the SMTP Users table.'),
     h('div', { class: 'form', style: 'margin-bottom:10px' },
-      field('SMTP host your app connects to', h('input', { value: o.host, oninput: (e) => { o.host = e.target.value.trim(); redraw(); } })),
+      field('SMTP host (fallback)', h('input', { value: o.host, oninput: (e) => { o.host = e.target.value.trim(); redraw(); } })),
+      h('label', { class: 'chk', style: 'align-self:end' }, h('input', { type: 'checkbox', checked: o.perIp, onchange: (e) => { o.perIp = e.target.checked; redraw(); } }), 'Use each IP’s own hostname'),
       field('MySQL table name', h('input', { value: o.table, oninput: (e) => { o.table = e.target.value.trim() || 'smtp_servers'; redraw(); } }))),
     table,
     h('div', { class: 'row', style: 'margin:12px 0 6px' }, h('strong', {}, 'MySQL'), h('button', { class: 'sm', onclick: () => navigator.clipboard.writeText(sql()).then(() => toast('SQL copied')) }, 'Copy SQL')), sqlBox,
@@ -1282,12 +1342,21 @@ function tabSettings() {
       h('p', {}, chk(c, 'tsa_enabled', 'Enable TSA automation (auto-throttles based on remote responses; requires kumo-tsa-daemon)'))),
     h('div', { class: 'card' }, h('h2', {}, 'Routing headers & queue defaults'),
       h('div', { class: 'form' },
-        field('Tenant header', inp(c, 'tenant_header', { ph: 'X-Tenant' })),
+        field('Pool header (pick a pool by name)', inp(c, 'tenant_header', { ph: 'X-Tenant' })),
         field('Campaign header', inp(c, 'campaign_header', { ph: 'X-Campaign' })),
         field('Max message age', inp(c.queue_defaults, 'max_age', { ph: '3 days' })),
         field('Retry interval', inp(c.queue_defaults, 'retry_interval', { ph: '20 minutes' })),
         field('Max retry interval', inp(c.queue_defaults, 'max_retry_interval', { ph: '8 hours' }))),
-      h('p', {}, chk(c, 'remove_tenant_header', 'Strip the tenant header before delivery'))),
+      h('p', {}, chk(c, 'remove_tenant_header', 'Strip the pool header before delivery'))),
+    h('div', { class: 'card' }, h('h2', {}, 'Log cleanup'),
+      h('p', { class: 'help' }, 'Delivery logs in /var/log/kumomta grow every day. This installs a nightly cron job on the server (03:17) that deletes logs older than the number of days below, and policy backups older than 30 days. 0 = turn off.'),
+      (() => {
+        const lr = { days: c.log_retention_days ?? 3 };
+        return h('div', { class: 'row' },
+          h('label', { class: 'chk' }, 'Keep logs for', h('input', { type: 'number', min: 0, max: 365, value: lr.days, style: 'width:80px', oninput: (e) => { lr.days = +e.target.value; } }), 'day(s)'),
+          isAdmin() ? h('button', { class: 'primary', onclick: () => act(() => api('POST', `/api/servers/${S.server.id}/log-retention`, { days: lr.days }))
+            .then((r) => openJob(r.job_id, async () => { if (!S.dirty) { setCfg(await api('GET', `/api/servers/${S.server.id}/config`)); renderTab(); } })) }, 'Apply on server') : null);
+      })()),
     h('div', { class: 'card' }, h('h2', {}, 'Custom init.lua (advanced)'),
       h('p', { class: 'help' }, 'Leave empty to let the portal generate init.lua. If you paste a policy here it is deployed as-is (the TOML helper files are still generated, so your policy can keep using them).'),
       h('textarea', { rows: 14, value: c.custom_init_lua || '', disabled: !isAdmin(), placeholder: '-- empty = generated policy', oninput: (e) => { c.custom_init_lua = e.target.value; markDirty(); } })));
@@ -1301,7 +1370,7 @@ function renderDiff(text) {
 }
 function tabDeploy() {
   const sid = S.server.id;
-  const opts = { validate: true, restart: true, note: '' };
+  const opts = { validate: true, restart: 'auto', note: '' };
   const prevBox = h('div', {});
   const verBox = h('div', {}, h('div', { class: 'muted' }, 'Loading…'));
   const drawPreview = () => {
@@ -1343,14 +1412,17 @@ function tabDeploy() {
       S.dirty ? h('div', { class: 'errors' }, 'You have unsaved changes. Save them first - deploy always uses the saved config.') : null,
       isAdmin() ? [
         h('div', { class: 'row', style: 'margin-bottom:12px' },
-          chkLocal(opts, 'validate', 'Validate with kumod --validate (auto-rollback on error)'),
-          chkLocal(opts, 'restart', 'Restart kumomta after applying'),
+          chkLocal(opts, 'validate', 'Validate first (live config untouched if invalid)'),
+          h('label', { class: 'chk' }, 'Restart:', h('select', { onchange: (e) => { opts.restart = e.target.value; } },
+            h('option', { value: 'auto' }, 'Auto - only when listeners/ports change (recommended)'),
+            h('option', { value: 'always' }, 'Always restart KumoMTA'),
+            h('option', { value: 'never' }, 'Never (hot reload only)'))),
           h('input', { placeholder: 'Change note (optional)', style: 'flex:1;min-width:200px', oninput: (e) => { opts.note = e.target.value; } }),
           h('button', { class: 'primary', disabled: S.dirty, onclick: () => {
             if (!confirm(`Deploy the saved config to ${S.server.name}?`)) return;
             act(() => api('POST', `/api/servers/${sid}/deploy`, opts)).then((r) => openJob(r.job_id, () => { S.preview = null; loadVersions(); loadPreview(); }));
           } }, 'Deploy to server')),
-        h('p', { class: 'help' }, 'The current policy directory is backed up to /opt/kumomta/etc/policy-backups/<timestamp> (last 20 kept). If validation or the restart fails, the previous files are restored automatically.'),
+        h('p', { class: 'help' }, 'Safe deploy: the new config is validated in a staging folder first, so an invalid config never reaches KumoMTA. Then the live policy is backed up (/opt/kumomta/etc/policy-backups, last 20 kept) and replaced. KumoMTA restarts only when listeners change; if it does not come back up, the previous config is restored and KumoMTA is started again. Only one deploy runs at a time.'),
       ] : null,
       prevBox),
     h('div', { class: 'card' }, h('h2', {}, 'Deploy history'), verBox));
@@ -1397,6 +1469,99 @@ function tabConsole() {
         h('select', { onchange: (e) => { if (e.target.value) { ta.value = e.target.value; ta.focus(); } e.target.value = ''; } },
           h('option', { value: '' }, 'Insert snippet…'), snippets.map(([l, c]) => h('option', { value: c }, l)))),
       hist) : null);
+}
+
+
+// ------------------------------------------------------------ Live monitor
+// A separate, simple page: per-IP relayed / delayed / failed with auto refresh.
+async function renderLive(sid) {
+  const servers = await act(() => api('GET', '/api/servers'));
+  if (!servers.length) { layout('live', h('div', { class: 'card empty' }, 'Add a server first.')); return; }
+  if (!sid || !servers.some((x) => x.id === sid)) { location.hash = `#/live/${servers[0].id}`; return; }
+  const L = S.live && S.live.sid === sid ? S.live : (S.live = { sid, date: today(), every: 30, show: 'all', provider: '', data: null, cfg: null, loading: false, updated: null, err: '' });
+  if (!L.cfg) { try { L.cfg = await api('GET', `/api/servers/${sid}/config`); } catch (e) { L.cfg = { sources: [] }; } }
+  const box = h('div', {});
+  const draw = () => box.replaceChildren(liveBody(L));
+  const load = async () => {
+    if (L.loading) return;
+    L.loading = true; draw();
+    try {
+      const qs = new URLSearchParams({ date: L.date, provider: L.provider, limit: 300, tz: tzOffset() });
+      L.data = await api('GET', `/api/servers/${sid}/maillog?${qs}`);
+      L.updated = new Date(); L.err = '';
+    } catch (e) { L.err = e.message; }
+    L.loading = false; draw();
+  };
+  const arm = () => {
+    if (S.liveTimer) clearInterval(S.liveTimer);
+    S.liveTimer = L.every && L.date === today() ? setInterval(() => { if (!document.hidden) load(); }, L.every * 1000) : null;
+  };
+  L.reload = load;
+  L.draw = draw;
+  layout('live',
+    h('div', { class: 'pmc-ribbon' },
+      h('div', { class: 'views' }, h('a', { class: 'on' }, 'Live monitor'), h('a', { onclick: () => { location.hash = `#/server/${sid}/monitor`; } }, 'Full log & queue actions')),
+      h('div', { class: 'acts', style: 'align-items:center;color:#fff' },
+        h('select', { onchange: (e) => { location.hash = `#/live/${e.target.value}`; } }, servers.map((x) => h('option', { value: x.id, selected: x.id === sid }, x.name))),
+        h('input', { type: 'date', value: L.date, max: today(), onchange: (e) => { if (e.target.value) { L.date = e.target.value; arm(); load(); } } }),
+        h('select', { title: 'Auto refresh (only for today)', onchange: (e) => { L.every = +e.target.value; arm(); } },
+          [[0, 'Auto refresh: off'], [15, 'every 15 s'], [30, 'every 30 s'], [60, 'every 60 s']].map(([v, l]) => h('option', { value: v, selected: L.every === v }, l))),
+        h('button', { class: 'pbtn orange', onclick: load }, '⟳ Refresh'))),
+    h('div', { class: 'pmc-body' }, box));
+  arm();
+  draw();
+  load();
+}
+
+function liveBody(L) {
+  const d = L.data;
+  const head = h('div', { class: 'row', style: 'margin-bottom:10px' },
+    h('strong', {}, `Date: ${L.date}`),
+    h('span', { class: 'muted small' }, L.loading ? 'Loading…' : L.updated ? `Updated ${L.updated.toLocaleTimeString()}${L.every && L.date === today() ? ` · auto refresh every ${L.every}s` : ''}` : ''),
+    h('span', { class: 'badge' }, 'recipients masked'),
+    L.err ? h('span', { class: 'badge bad' }, L.err) : null);
+  if (!d) return h('div', {}, head, h('div', { class: 'ppanel' }, h('div', { class: 'pb empty' }, L.loading ? 'Reading logs on the server…' : 'No data.')));
+  const t = d.totals || {};
+  const rate = (c) => { const n = (c.relayed || 0) + (c.failed || 0); return n ? Math.round((100 * (c.relayed || 0)) / n) + '%' : '—'; };
+  const srcBy = Object.fromEntries((L.cfg.sources || []).map((x) => [x.name, x]));
+  const names = [...new Set([...(L.cfg.sources || []).filter((x) => x.enabled !== false).map((x) => x.name), ...Object.keys(d.by_source || {})])];
+  const ipRows = names.map((n) => ({ n, c: (d.by_source || {})[n] || {}, src: srcBy[n] }))
+    .sort((a, b) => ((b.c.relayed || 0) + (b.c.delayed || 0) + (b.c.failed || 0)) - ((a.c.relayed || 0) + (a.c.delayed || 0) + (a.c.failed || 0)));
+  const bar = (c) => {
+    const tot = (c.relayed || 0) + (c.delayed || 0) + (c.failed || 0) || 1;
+    return h('div', { class: 'bar' }, h('i', { class: 'g', style: `width:${(100 * (c.relayed || 0)) / tot}%` }),
+      h('i', { class: 'o', style: `width:${(100 * (c.delayed || 0)) / tot}%` }), h('i', { class: 'r', style: `width:${(100 * (c.failed || 0)) / tot}%` }));
+  };
+  const filters = [['all', 'All'], ['relayed', 'Relayed'], ['delayed', 'Delayed'], ['failed', 'Failed']];
+  const provs = [['', 'All providers'], ['gmail', 'Gmail'], ['yahoo', 'Yahoo'], ['outlook', 'Outlook'], ['aol', 'Aol'], ['comcast', 'Comcast']];
+  const rows = (d.rows || []).filter((r) => r.action !== 'received' && (L.show === 'all' || r.action === L.show)).slice(0, 150);
+  return h('div', {}, head,
+    h('div', { class: 'stats' },
+      h('div', { class: 'stat' }, h('span', {}, 'Received'), h('b', {}, t.received || 0)),
+      h('div', { class: 'stat' }, h('span', {}, 'Relayed (delivered)'), h('b', { class: 'st-relayed' }, t.relayed || 0)),
+      h('div', { class: 'stat' }, h('span', {}, 'Delayed (retrying)'), h('b', { class: 'st-delayed' }, t.delayed || 0)),
+      h('div', { class: 'stat' }, h('span', {}, 'Failed (bounced)'), h('b', { class: 'st-failed' }, t.failed || 0)),
+      h('div', { class: 'stat' }, h('span', {}, 'Delivery rate'), h('b', {}, rate(t)))),
+    h('div', { class: 'ppanel' }, h('div', { class: 'ph' }, h('span', {}, 'Per IP')),
+      h('div', { class: 'tw' }, h('table', { class: 'acct' },
+        h('thead', {}, h('tr', {}, ['IP', 'Hostname (EHLO)', 'Relayed', 'Delayed', 'Failed', 'Total', '', 'Rate'].map((x) => h('th', {}, x)))),
+        h('tbody', {}, ipRows.map(({ n, c, src }) => h('tr', {},
+          h('td', { class: 'mono' }, src ? src.source_address : n), h('td', { class: 'small' }, src ? src.ehlo_domain || '—' : '(not in portal)'),
+          h('td', { class: 'st-relayed', style: 'text-align:right' }, c.relayed || 0), h('td', { class: 'st-delayed', style: 'text-align:right' }, c.delayed || 0),
+          h('td', { class: 'st-failed', style: 'text-align:right' }, c.failed || 0),
+          h('td', { style: 'text-align:right' }, (c.relayed || 0) + (c.delayed || 0) + (c.failed || 0)),
+          h('td', { style: 'width:140px' }, bar(c)), h('td', { style: 'text-align:right' }, rate(c)))))))),
+    h('div', { class: 'ppanel' },
+      h('div', { class: 'ph' }, h('span', {}, `Latest deliveries (${rows.length})`),
+        h('span', { class: 'row', style: 'gap:4px;font-weight:400' },
+          filters.map(([k, l]) => h('button', { class: 'prov' + (L.show === k ? ' on' : ''), onclick: () => { L.show = k; L.draw && L.draw(); } }, l)),
+          h('select', { onchange: (e) => { L.provider = e.target.value; L.reload && L.reload(); } }, provs.map(([k, l]) => h('option', { value: k, selected: L.provider === k }, l))))),
+      rows.length ? h('div', { class: 'acct-wrap', style: 'max-height:460px' }, h('table', { class: 'acct' },
+        h('thead', {}, h('tr', {}, ['Time', 'IP', 'From', 'To', 'Status', 'Response'].map((x) => h('th', {}, x)))),
+        h('tbody', {}, rows.map((r) => h('tr', {},
+          h('td', { style: 'white-space:nowrap' }, r.ts.slice(11)), h('td', { class: 'mono' }, r.ip || '—'), h('td', {}, r.from), h('td', {}, r.to),
+          h('td', { style: 'text-align:center' }, h('span', { class: 'st-' + r.action }, r.action)), h('td', { class: 'small' }, r.report))))))
+        : h('div', { class: 'pb muted' }, 'No deliveries for this date / filter yet.')));
 }
 
 // ----------------------------------------------------------------- Jobs tab

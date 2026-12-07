@@ -23,7 +23,7 @@ from .secretbox import SecretBox
 from .store import Store, hash_password, verify_password
 
 STATIC_DIR = os.path.join(os.path.dirname(__file__), "static")
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
 HOST_RE = re.compile(r"^[A-Za-z0-9.:_-]{1,253}$")
 USER_RE = re.compile(r"^[a-z_][a-z0-9_.-]{0,31}$")
@@ -56,6 +56,17 @@ def doh_txt(name):
         except Exception:  # noqa: BLE001
             continue
     return None
+
+
+def mask_email(e):
+    """pruthiwi319@gmail.com -> pr*******19@gmail.com (always applied to logs shown in the portal)."""
+    e = str(e or "")
+    if "@" not in e:
+        return e
+    u, d = e.rsplit("@", 1)
+    if len(u) <= 3:
+        return (u[:1] or "") + "**@" + d
+    return u[:2] + "*" * max(2, len(u) - 4) + u[-2:] + "@" + d
 
 
 def rdns_lookup(ip, ehlo=""):
@@ -371,7 +382,11 @@ class Portal:
             find = (req.query.get("find") or "")[:100]
             prov = PROVIDERS.get(req.query.get("provider") or "", [])
             limit = max(10, min(int(req.query.get("limit") or 500), 5000))
-            code, out = Executor(s, self.data_dir).run(scripts.maillog(date, find, prov, limit), timeout=180)
+            try:
+                tz = max(-840, min(840, int(req.query.get("tz", ""))))
+            except ValueError:
+                tz = None
+            code, out = Executor(s, self.data_dir).run(scripts.maillog(date, find, prov, limit, tz), timeout=180)
             line = (out.strip().splitlines() or [""])[-1]
             try:
                 data = json.loads(line)
@@ -382,6 +397,7 @@ class Portal:
             ipmap = {x["name"]: x["source_address"] for x in s["config"].get("sources", [])}
             for row in data["rows"]:
                 row["ip"] = ipmap.get(row["source"], row["source"])
+                row["to"] = mask_email(row.get("to", ""))  # recipients are always masked
             data["ip_of"] = ipmap
             return data
 
@@ -630,6 +646,23 @@ class Portal:
             self.store.audit(user["username"], "smtp-test", {"server": s["name"], "smtp_user": username, "to": to})
             return {"job_id": jid}
 
+        @r("POST", S + "/log-retention", role="admin")
+        def log_retention(req, user, sid):
+            s = self._server(sid)
+            try:
+                days = int(req.json().get("days", 3))
+            except (TypeError, ValueError):
+                raise HttpError(400, "Days must be a number")
+            if not 0 <= days <= 365:
+                raise HttpError(400, "Days must be between 0 (off) and 365")
+            cfg = s["config"]
+            cfg["log_retention_days"] = days
+            self.store.x("UPDATE servers SET config=? WHERE id=?", (json.dumps(cfg), s["id"]))
+            jid = self.jobs.submit(s, "logs", f"Log cleanup: keep {days} day(s)" if days else "Log cleanup: off",
+                                   scripts.log_retention(days), user["username"], timeout=300)
+            self.store.audit(user["username"], "log_retention", {"server": s["name"], "days": days})
+            return {"job_id": jid}
+
         # ESP-style credentials ---------------------------------------
         @r("GET", S + r"/smtp-users/([^/]+)/password", role="admin")
         def smtp_user_password(req, user, sid, uname):
@@ -693,8 +726,10 @@ class Portal:
                 self.store.x("UPDATE servers SET config=? WHERE id=?", (json.dumps(cfg), sid_i))
                 return "\n==> Certificate paths saved in the portal. Deploy to start using it.\n"
 
-            jid = self.jobs.submit(s, "tls", f"Let's Encrypt certificate for {host}",
-                                   scripts.letsencrypt(host, email), user["username"], timeout=600, on_done=done)
+            extra = sorted({x.get("ehlo_domain") for x in s["config"].get("sources", [])
+                            if x.get("enabled", True) and generator.DOMAIN_RE.match(x.get("ehlo_domain") or "")} - {host})
+            jid = self.jobs.submit(s, "tls", f"Let's Encrypt certificate for {host}" + (f" + {len(extra)} IP hostnames" if extra else ""),
+                                   scripts.letsencrypt(host, email, extra), user["username"], timeout=600, on_done=done)
             self.store.audit(user["username"], "tls.letsencrypt", {"server": s["name"], "host": host})
             return {"job_id": jid}
 
@@ -783,8 +818,12 @@ class Portal:
     def _deploy_files(self, s, files, opts, user, note="", listens=None, source_ips=None):
         vid = self.store.x("INSERT INTO versions(server_id,files,note,status,created,created_by) VALUES(?,?,?,?,?,?)",
                            (s["id"], json.dumps(files), note[:200], "pending", time.time(), user["username"]))
-        script = scripts.deploy(files, validate=bool(opts.get("validate", True)),
-                                restart=bool(opts.get("restart", True)), listens=listens, source_ips=source_ips)
+        rs = opts.get("restart", "auto")
+        restart = rs if rs in ("auto", "always", "never") else ("auto" if rs else "never")
+        init = files.get(f"{generator.POLICY_DIR}/init.lua", "")
+        validate_init = init.replace(f"{generator.POLICY_DIR}/", "__KP_STAGE__/")
+        script = scripts.deploy(files, validate=bool(opts.get("validate", True)), restart=restart,
+                                listens=listens, source_ips=source_ips, validate_init=validate_init)
 
         def done(code, output):
             ok = code == 0 and "DEPLOY_OK" in output

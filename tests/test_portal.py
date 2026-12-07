@@ -50,7 +50,8 @@ class GeneratorTests(unittest.TestCase):
 
     def test_queues(self):
         t = self.toml("queues.toml")
-        self.assertEqual(t["tenant"]["acme"]["egress_pool"], "warm")
+        self.assertNotIn("acme", t["tenant"])                       # user tenants were removed in 1.4
+        self.assertEqual(t["tenant"]["__pool__warm"]["egress_pool"], "warm")
         self.assertEqual(t["queue"]["default"]["egress_pool"], "warm")
 
     def test_shaping(self):
@@ -77,7 +78,7 @@ class GeneratorTests(unittest.TestCase):
         with self.assertRaises(g.ConfigError) as cm:
             g.normalize(bad)
         msg = str(cm.exception)
-        for needle in ("a b", "999.1.1.1", "unknown source 'zz'", "missing", "fast", "nope"):
+        for needle in ("a b", "999.1.1.1", "unknown source 'zz'", "fast", "nope"):
             self.assertIn(needle, msg)
 
     def test_injection_is_escaped(self):
@@ -282,6 +283,25 @@ class AuthRelayTests(unittest.TestCase):
     def test_no_wildcard_when_auth_disabled(self):
         c = g.normalize({"smtp_auth": {"enabled": False}})
         self.assertNotIn('["*"]', g.render_listener_domains(c))
+
+
+class PoolHeaderRoutingTests(unittest.TestCase):
+    def test_pool_header_works_without_login(self):
+        c = g.normalize({"sources": [{"name": "a", "source_address": "203.0.113.1"}],
+                         "pools": [{"name": "bulk", "members": [{"source": "a"}]}],
+                         "tenants": [{"name": "old", "pool": "bulk"}]})
+        self.assertEqual(c["tenants"], [])
+        lua = g.render_init_lua(c)
+        self.assertIn('["bulk"] = "__pool__bulk"', lua)
+        self.assertIn("elseif wanted then", lua)
+        self.assertNotIn("smtp_server_auth_plain", lua)
+        self.assertNotIn("{  }", lua.replace("local SMTP_USERS = {}", ""))
+
+    def test_policy_dir_for_staged_validation(self):
+        c = g.normalize({})
+        lua = g.render_init_lua(c, policy_dir="/opt/kumomta/etc/policy-staging/x")
+        self.assertIn("/opt/kumomta/etc/policy-staging/x/sources.toml", lua)
+        self.assertNotIn('"/opt/kumomta/etc/policy/sources.toml"', lua)
 
 
 if __name__ == "__main__":

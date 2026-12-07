@@ -19,6 +19,9 @@ find = (a.get("find") or "").lower()
 provider = [p.lower() for p in (a.get("provider") or [])]
 limit = int(a.get("limit") or 500)
 log_dir = a.get("log_dir") or "/var/log/kumomta"
+# Viewer's timezone (minutes east of UTC, e.g. 330 for IST). Dates/times are shown and filtered in it,
+# so "today" in the portal is the viewer's today, not the server's (UTC) today.
+TZ = dt.timezone(dt.timedelta(minutes=int(a["tz"]))) if a.get("tz") is not None else None
 
 ACTION = {
     "Reception": "received",
@@ -42,14 +45,18 @@ def segments():
 
 def ts_of(r):
     t = r.get("timestamp")
-    if isinstance(t, (int, float)):
-        return dt.datetime.fromtimestamp(t)
-    if isinstance(t, str):
-        try:
-            return dt.datetime.fromisoformat(t.replace("Z", "+00:00")).astimezone().replace(tzinfo=None)
-        except ValueError:
+    try:
+        if isinstance(t, (int, float)):
+            d = dt.datetime.fromtimestamp(t, dt.timezone.utc)
+        elif isinstance(t, str):
+            d = dt.datetime.fromisoformat(t.replace("Z", "+00:00"))
+            if d.tzinfo is None:
+                d = d.replace(tzinfo=dt.timezone.utc)
+        else:
             return None
-    return None
+    except (ValueError, OverflowError, OSError):
+        return None
+    return (d.astimezone(TZ) if TZ else d.astimezone()).replace(tzinfo=None)
 
 
 def first(v):

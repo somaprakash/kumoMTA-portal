@@ -50,6 +50,7 @@ DEFAULT_CONFIG = {
         "tls_private_key": "",
     },
     "smtp_users": [],        # {username, salt, hash, pool, allow_override, enabled, note}
+    "log_retention_days": 3,  # set via the log-retention action (cron on the server)
     "custom_init_lua": "",
 }
 
@@ -198,17 +199,8 @@ def normalize(cfg: dict) -> dict:
     if out["default_pool"] and out["default_pool"] not in pnames:
         err(f"default pool '{out['default_pool']}' does not exist")
 
-    # Tenants
-    tnames = set()
-    for t in out["tenants"]:
-        n = t.get("name", "")
-        if not NAME_RE.match(n):
-            err(f"tenant name '{n}' is invalid")
-        if n in tnames:
-            err(f"duplicate tenant '{n}'")
-        tnames.add(n)
-        if t.get("pool") not in pnames:
-            err(f"tenant '{n}' references unknown pool '{t.get('pool')}'")
+    # Tenants were removed in 1.4: pools are chosen by SMTP user, by pool-name header, or the default pool.
+    out["tenants"] = []
 
     # DKIM
     seen = set()
@@ -331,10 +323,6 @@ def normalize(cfg: dict) -> dict:
         u["note"] = str(u.get("note") or "")[:200]
         u.pop("has_password", None)
         u.pop("pw_stored", None)
-    for t in out["tenants"]:
-        if t.get("name", "").startswith(POOL_TENANT_PREFIX):
-            err(f"tenant names may not start with {POOL_TENANT_PREFIX}")
-
     if errs:
         raise ConfigError("\n".join(errs))
     return out
@@ -437,12 +425,8 @@ def render_queues(c):
     for k, v in c["queue_defaults"].items():
         lines.append(f"{k} = {tstr(v)}")
     lines.append("")
-    for t in c["tenants"]:
-        lines.append(f"[tenant.{tstr(t['name'])}]")
-        lines.append(f"egress_pool = {tstr(t['pool'])}")
-        lines.append("")
     if c["pools"]:
-        lines.append("# One internal tenant per pool (routes SMTP AUTH users and per-IP tests)")
+        lines.append("# One internal tenant per pool (routes SMTP users, the pool header and per-IP tests)")
         for p in c["pools"]:
             lines.append(f"[tenant.{tstr(POOL_TENANT_PREFIX + p['name'])}]")
             lines.append(f"egress_pool = {tstr(p['name'])}")
@@ -513,27 +497,23 @@ def _listener(addr, c, relay_hosts):
     return "\n".join(lines) + "\n"
 
 
-def _auth_block(c):
-    """Lua for SMTP AUTH users (PowerMTA <smtp-user> equivalent)."""
-    users = [u for u in c["smtp_users"] if u["enabled"]]
-    rows = []
-    for u in users:
-        rows.append(
-            f"  [{lstr(u['username'])}] = {{ salt = {lstr(u['salt'])}, hash = {lstr(u['hash'])}, "
-            f"tenant = {lstr(POOL_TENANT_PREFIX + u['pool'])}, allow_override = {'true' if u['allow_override'] else 'false'} }},")
-    # Names an authenticated user may put in the tenant header: tenant names and pool names.
-    routes = [f"  [{lstr(t['name'])}] = {lstr(t['name'])}," for t in c["tenants"]]
-    routes += [f"  [{lstr(p['name'])}] = {lstr(POOL_TENANT_PREFIX + p['name'])}," for p in c["pools"]
-               if p["name"] not in {t["name"] for t in c["tenants"]}]
+def _routing_block(c, auth_on):
+    """Lua that picks the pool (via an internal per-pool tenant) for every message:
+       1. SMTP user logged in  -> that user's pool (or the header's pool if override is allowed)
+       2. no login, header "<pool header>: <pool name>" -> that pool
+       3. otherwise            -> default pool (queues.toml)"""
     header = c["tenant_header"] or "X-Tenant"
-    return f"""
+    routes = [f"  [{lstr(p['name'])}] = {lstr(POOL_TENANT_PREFIX + p['name'])}," for p in c["pools"]]
+    users = [u for u in c["smtp_users"] if u["enabled"]] if auth_on else []
+    rows = [f"  [{lstr(u['username'])}] = {{ salt = {lstr(u['salt'])}, hash = {lstr(u['hash'])}, "
+            f"tenant = {lstr(POOL_TENANT_PREFIX + u['pool'])}, allow_override = {'true' if u['allow_override'] else 'false'} }},"
+            for u in users]
+    auth = ""
+    if auth_on:
+        auth = f"""
 -- SMTP AUTH users (managed in KumoPortal > SMTP Users). Passwords are salted SHA-256.
 local SMTP_USERS = {{
 {chr(10).join(rows)}
-}}
--- Header values an authenticated user may use to pick another tenant / pool
-local ROUTES = {{
-{chr(10).join(routes)}
 }}
 
 kumo.on('smtp_server_auth_plain', function(authz, authc, password, conn_meta)
@@ -543,28 +523,38 @@ kumo.on('smtp_server_auth_plain', function(authz, authc, password, conn_meta)
   end
   return kumo.digest.sha256(u.salt .. password).hex == u.hash
 end)
+"""
+    else:
+        auth = "\nlocal SMTP_USERS = {}\n"
+    return f"""{auth}
+-- Pool names that may be requested with the "{header}" header
+local POOL_ROUTES = {{
+{chr(10).join(routes)}
+}}
 
--- Pick the tenant (and so the IP pool) for a message.
+-- Pick the pool for a message
 local function route_message(msg)
   local hdr = msg:get_first_named_header_value({lstr(header)})
   queue_helper:apply(msg)
+  local wanted = hdr and POOL_ROUTES[hdr]
   local user = SMTP_USERS[msg:get_meta('authn_id') or '']
   if user then
-    local wanted = hdr and ROUTES[hdr]
     if user.allow_override and wanted then
       msg:set_meta('tenant', wanted)
     else
       msg:set_meta('tenant', user.tenant)
     end
+  elseif wanted then
+    msg:set_meta('tenant', wanted)
   end
 end
 """
 
 
-def render_init_lua(c):
+def render_init_lua(c, policy_dir=None):
     if c.get("custom_init_lua", "").strip():
         return c["custom_init_lua"].rstrip() + "\n"
-    P = POLICY_DIR
+    P = policy_dir or POLICY_DIR
     sa = c["smtp_auth"]
     auth_on = sa["enabled"] and any(u["enabled"] for u in c["smtp_users"])
     listeners = "".join(_listener(a, c, c["relay_hosts"]) for a in c["smtp_listen"])
@@ -577,7 +567,7 @@ def render_init_lua(c):
         + ("  publish = { 'http://127.0.0.1:8008' },\n  subscribe = { 'http://127.0.0.1:8008' },\n" if tsa else "")
         + f"  extra_files = {{ {lstr(P + '/shaping.toml')} }},\n}}\n"
     )
-    route = _auth_block(c) if auth_on else "\nlocal function route_message(msg)\n  queue_helper:apply(msg)\nend\n"
+    route = _routing_block(c, auth_on)
     return f"""-- Managed by KumoPortal - manual edits will be overwritten on next deploy.
 -- To take over this file, paste your own policy into "Custom init.lua" in the portal.
 local kumo = require 'kumo'
@@ -595,7 +585,7 @@ local dkim_signer = dkim_sign:setup {{ {lstr(P + '/dkim_data.toml')} }}
 
 -- Traffic shaping{' (with TSA automation)' if tsa else ''}
 {shaper}
--- Tenants -> pools, queue defaults
+-- Pools per message, queue defaults
 local queue_helper = queue_module:setup {{ {lstr(P + '/queues.toml')} }}
 {route}
 kumo.on('init', function()

@@ -117,24 +117,81 @@ echo "==> Pre-flight OK"
 """
 
 
-def deploy(files: dict, validate=True, restart=True, listens=None, source_ips=None):
-    """Back up current policy, write files, validate (auto-rollback on failure), restart."""
-    writes = []
+def deploy(files: dict, validate=True, restart="auto", listens=None, source_ips=None, validate_init=None):
+    """Safe deploy:
+       1. lock (one deploy at a time)            2. pre-flight (IPs exist, ports free)
+       3. write + VALIDATE in a staging folder   -> live policy untouched if invalid
+       4. decide restart: auto = only if the init() block (listeners, spool, logs) changed
+       5. back up live policy, install new files
+       6. restart (or hot-reload) and WAIT until kumod is up and listening; auto-recover on failure
+    validate_init: init.lua text with the policy dir replaced by __KP_STAGE__ (so validation reads the
+    staged TOML files instead of the live ones)."""
+    if restart is True:
+        restart = "auto"
+    elif restart is False:
+        restart = "never"
+    stage_writes = []
+    installs = []
     for path, content in files.items():
         b64 = base64.b64encode(content.encode()).decode()
-        writes.append(f"echo {q(b64)} | base64 -d > \"$STAGE/$(basename {q(path)})\"")
-        mode = "0640" if path.endswith("init.lua") else "0644"  # init.lua holds SMTP password hashes
-        writes.append(f"install -m {mode} $OWN \"$STAGE/$(basename {q(path)})\" {q(path)} || {{ restore; exit 6; }}")
-    write_block = "\n".join(writes)
+        name = path.rsplit("/", 1)[-1]
+        stage_writes.append(f"echo {q(b64)} | base64 -d > \"$STAGE/{name}\"")
+        mode = "0640" if name.endswith(".lua") else "0644"  # init.lua holds SMTP password hashes
+        installs.append(f"install -m {mode} $OWN \"$STAGE/{name}\" {q(path)} || {{ restore; exit 6; }}")
+    vinit = base64.b64encode((validate_init or files.get(f"{POLICY_DIR}/init.lua", "")).encode()).decode()
+    ports = sorted({a.rpartition(":")[2] for a in (listens or [])})
+    port_check = " ".join(ports)
     return PREAMBLE + f"""
 POLICY={POLICY_DIR}
 if [ ! -x {KUMOD} ]; then echo "ERROR: KumoMTA is not installed on this host. Run Install first."; exit 3; fi
+exec 9>/run/kumoportal-deploy.lock
+if ! flock -n 9; then echo "ERROR: another deploy is running on this server - wait for it to finish."; exit 8; fi
 {_preflight(listens, source_ips)}
 STAMP=$(date +%Y%m%d-%H%M%S)
-BACKUP=/opt/kumomta/etc/policy-backups/$STAMP
-STAGE=$(mktemp -d)
 OWN=""; id kumod >/dev/null 2>&1 && OWN="-o kumod -g kumod"
+STAGE=/opt/kumomta/etc/policy-staging/$STAMP
+mkdir -p "$STAGE" && chmod 750 "$STAGE"
 trap 'rm -rf "$STAGE"' EXIT
+{chr(10).join(stage_writes)}
+echo {q(vinit)} | base64 -d | sed "s#__KP_STAGE__#$STAGE#g" > "$STAGE/validate-init.lua"
+[ -n "$OWN" ] && chown -R kumod:kumod /opt/kumomta/etc/policy-staging
+echo "==> Prepared {len(files)} policy files in a staging folder"
+
+if {"true" if validate else "false"}; then
+  echo "==> Validating the NEW policy before touching the live one"
+  VOUT=$({KUMOD} --policy "$STAGE/validate-init.lua" --user kumod --validate 2>&1); VRC=$?
+  echo "$VOUT" | grep -v 'fewer than 4 cores'
+  if [ "$VRC" -ne 0 ]; then
+    echo "ERROR: the new policy is invalid (see above). Nothing was changed - KumoMTA keeps running as before."
+    exit 4
+  fi
+  echo "==> Validation OK"
+fi
+
+# Restart only when needed: listeners/spool/logs live in the init() block; everything else is hot-reloaded.
+MODE={q(restart)}
+NEED=no
+if [ "$MODE" = "always" ]; then NEED=yes
+elif [ "$MODE" = "auto" ]; then
+  NEED=$(python3 - "$POLICY/init.lua" "$STAGE/init.lua" <<'PYEOF'
+import sys
+def block(p):
+    try:
+        t = open(p).read()
+    except OSError:
+        return None
+    i = t.find("kumo.on('init'")
+    if i < 0:
+        return t
+    j = t.find("\\nend)", i)
+    return t[i:j]
+print("yes" if block(sys.argv[1]) != block(sys.argv[2]) else "no")
+PYEOF
+)
+  systemctl is-active --quiet kumomta || NEED=yes
+fi
+
+BACKUP=/opt/kumomta/etc/policy-backups/$STAMP
 mkdir -p "$BACKUP" "$POLICY"
 cp -a "$POLICY"/. "$BACKUP"/ 2>/dev/null
 echo "==> Backed up current policy to $BACKUP"
@@ -143,42 +200,47 @@ restore() {{
   rm -f "$POLICY"/*.lua "$POLICY"/*.toml
   cp -a "$BACKUP"/. "$POLICY"/
 }}
-{write_block}
-echo "==> Wrote {len(files)} policy files to $POLICY"
-if {"true" if validate else "false"}; then
-  echo "==> Validating policy"
-  if ! {KUMOD} --policy "$POLICY/init.lua" --user kumod --validate; then
-    echo "ERROR: validation failed - nothing was applied."
-    restore
-    exit 4
-  fi
-  echo "==> Validation OK"
-fi
-if {"true" if restart else "false"}; then
-  echo "==> Restarting kumomta"
+{chr(10).join(installs)}
+echo "==> Installed new policy files"
+
+wait_up() {{
+  # kumod must be active, stay active, and listen on every configured SMTP port
+  for i in $(seq 1 30); do
+    sleep 1
+    systemctl is-active --quiet kumomta || continue
+    ok=1
+    for p in {port_check}; do ss -ltnpH "( sport = :$p )" 2>/dev/null | grep -q kumod || ok=0; done
+    [ "$ok" = 1 ] && [ "$i" -ge 3 ] && return 0
+  done
+  return 1
+}}
+
+if [ "$NEED" = yes ]; then
+  echo "==> Restarting kumomta (listeners or service settings changed)"
   SINCE=$(date '+%Y-%m-%d %H:%M:%S')
   systemctl reset-failed kumomta 2>/dev/null
   systemctl restart kumomta
-  sleep 3
-  if ! systemctl is-active --quiet kumomta; then
-    echo "ERROR: kumomta failed to start with the new policy. KumoMTA said:"
+  if ! wait_up; then
+    echo "ERROR: kumomta did not come up with the new policy. KumoMTA said:"
     journalctl -u kumomta --since "$SINCE" --no-pager -o cat 2>/dev/null | grep -v 'fewer than 4 cores' | grep -iE 'error|fail|bind|address|denied|panic' | head -20
     restore
     echo "==> Starting kumomta again with the previous policy"
     systemctl reset-failed kumomta 2>/dev/null
     sleep 2
-    systemctl start kumomta
-    sleep 3
-    if systemctl is-active --quiet kumomta; then
-      echo "==> kumomta is running again with the previous policy (nothing changed)."
-    else
-      echo "ERROR: kumomta is still not running. Check: journalctl -u kumomta -n 80"
-    fi
+    systemctl restart kumomta
+    if wait_up; then echo "==> kumomta is running again with the previous policy (nothing changed)."
+    else echo "ERROR: kumomta is still not running. Check: journalctl -u kumomta -n 80"; fi
     exit 5
   fi
-  echo "==> kumomta is running"
+  echo "==> kumomta restarted and listening"
 else
-  echo "==> Files applied without restart (KumoMTA reloads changed policy files automatically)."
+  echo "==> No restart needed - KumoMTA picks up the changed files automatically"
+  sleep 3
+  if ! systemctl is-active --quiet kumomta; then
+    echo "WARNING: kumomta was not running - starting it"
+    systemctl reset-failed kumomta 2>/dev/null; systemctl start kumomta
+    wait_up || {{ echo "ERROR: kumomta does not start - check: journalctl -u kumomta -n 80"; exit 5; }}
+  fi
 fi
 ls -1t /opt/kumomta/etc/policy-backups | tail -n +21 | while read -r d; do rm -rf "/opt/kumomta/etc/policy-backups/$d"; done
 echo "DEPLOY_OK"
@@ -312,18 +374,29 @@ PY
 """
 
 
-def letsencrypt(hostname, email):
+def letsencrypt(hostname, email, extra_names=None):
+    """One certificate for the server hostname plus every per-IP hostname that already points at this
+    server (names whose DNS is not ready yet are skipped, so one missing record can't break the request)."""
     tls = "/opt/kumomta/etc/tls"
     crt, key = f"{tls}/{hostname}.crt", f"{tls}/{hostname}.key"
+    names = " ".join(q(n) for n in dict.fromkeys([hostname] + list(extra_names or [])))
     return PREAMBLE + f"""
 set -e
+MYIPS=$(ip -o addr show | awk '{{print $4}}' | cut -d/ -f1)
+DOMS=""
+for n in {names}; do
+  R=$(getent ahostsv4 "$n" | awk '{{print $1}}' | sort -u)
+  if [ -n "$R" ] && echo "$R" | grep -qxF -f <(echo "$MYIPS"); then DOMS="$DOMS -d $n"; echo "==> include $n"
+  elif [ "$n" = {q(hostname)} ]; then echo "ERROR: {hostname} does not resolve to this server yet - add its DNS A record first."; exit 2
+  else echo "==> skip $n (no DNS A record pointing to this server yet - add it and request again later)"; fi
+done
 if ! command -v certbot >/dev/null; then
   echo "==> Installing certbot"
   if command -v apt-get >/dev/null; then apt-get update -y && apt-get install -y certbot
   else dnf install -y epel-release && dnf install -y certbot; fi
 fi
-echo "==> Requesting certificate for {hostname} (needs DNS A record -> this server and port 80 open)"
-certbot certonly --standalone --non-interactive --agree-tos -m {q(email)} -d {q(hostname)} --keep-until-expiring
+echo "==> Requesting one certificate for:$DOMS (port 80 must be open)"
+certbot certonly --standalone --non-interactive --agree-tos -m {q(email)} --cert-name {q(hostname)} --expand $DOMS --keep-until-expiring
 mkdir -p {tls}
 HOOK=/etc/letsencrypt/renewal-hooks/deploy/kumomta.sh
 cat > "$HOOK" <<'HOOKEOF'
@@ -349,11 +422,12 @@ def _remote_py(name):
         return f.read()
 
 
-def maillog(date, find="", provider=None, limit=500):
-    """Read KumoMTA delivery logs for one day on the server; prints one JSON document."""
+def maillog(date, find="", provider=None, limit=500, tz=None):
+    """Read KumoMTA delivery logs for one day on the server; prints one JSON document.
+    tz = viewer's offset from UTC in minutes (dates and times are shown in the viewer's timezone)."""
     import json
     args = base64.b64encode(json.dumps({"date": date, "find": find, "provider": provider or [],
-                                        "limit": limit}).encode()).decode()
+                                        "limit": limit, "tz": tz}).encode()).decode()
     return f"""set -u
 command -v python3 >/dev/null || {{ echo '{{"error": "python3 is needed on the server"}}'; exit 0; }}
 KP_ARGS={q(args)} python3 - <<'PYEOF'
@@ -425,3 +499,30 @@ print(f"RESUMED {{n}} suspension(s)" if n else "Nothing was paused for that targ
 PYEOF
 """
     raise ValueError("unknown action")
+
+
+def log_retention(days):
+    """Install a daily cron job that deletes KumoMTA delivery logs older than `days` days
+    (and policy backups older than 30 days). days=0 removes the job."""
+    days = int(days)
+    cron = "/etc/cron.d/kumoportal-log-cleanup"
+    if days <= 0:
+        return PREAMBLE + f'rm -f {cron} && echo "==> Log cleanup disabled (removed {cron})"\n'
+    line = (f"17 3 * * * root find /var/log/kumomta -type f -mtime +{days - 1} -delete >/dev/null 2>&1; "
+            f"find /opt/kumomta/etc/policy-backups -mindepth 1 -maxdepth 1 -mtime +30 -exec rm -rf {{}} + >/dev/null 2>&1")
+    return PREAMBLE + f"""
+echo "==> Before: $(du -sh /var/log/kumomta 2>/dev/null | cut -f1) in /var/log/kumomta"
+cat > {cron} <<'CRONEOF'
+# Managed by KumoPortal: keep {days} day(s) of KumoMTA delivery logs. Runs daily at 03:17.
+SHELL=/bin/bash
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+{line}
+CRONEOF
+chmod 644 {cron}
+echo "==> Installed {cron}:"
+grep -v '^#' {cron}
+echo "==> Cleaning now"
+find /var/log/kumomta -type f -mtime +{days - 1} -print -delete | sed 's/^/    deleted /' | tail -20
+echo "==> After: $(du -sh /var/log/kumomta 2>/dev/null | cut -f1) in /var/log/kumomta"
+echo "==> Logs older than {days} day(s) will now be deleted automatically every night."
+"""

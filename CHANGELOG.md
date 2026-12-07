@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.4.0 — 2026-12-07
+
+- **Tenants removed.** Old tenant entries are dropped automatically on save. Pool selection: SMTP user's pool → `X-Tenant: <pool name>` header → default pool.
+- **Live monitor page** (sidebar → Live monitor): per-IP relayed / delayed / failed counts, delivery %, latest deliveries, auto-refresh (15/30/60s), working date picker (viewer's timezone).
+- **Safer deploys:** deploy lock, pre-flight checks (IPs on interface, ports free), staged validation (live config untouched if invalid), restart only when listeners/service settings change, wait-until-listening, automatic rollback on bad start. Deploy tab restart mode: Auto / Always / Never.
+- **Log cleanup:** Settings → Log cleanup installs `/etc/cron.d/kumoportal-log-cleanup` (default: keep 3 days).
+- **Unique hostname per IP:** IPs → "Assign unique hostnames…" (pattern `mta{n}.<domain>`), duplicate-hostname badge, DNS records dialog; One-user-per-IP wizard and credential export use each IP's own host.
+- **Recipient masking is always on** (masked server-side).
+
 ## 1.3.0
 - **ESP-style SMTP credentials** (like SMTP.com / Mailercloud / SenderBird): 👁 Show / Copy password, Credentials card
   (host, port, encryption, user, password, PHPMailer, .env), per-user **Test** that logs in, sends a test mail and then

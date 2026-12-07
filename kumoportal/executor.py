@@ -89,6 +89,7 @@ class JobManager:
         self.lock = threading.Lock()
         # Anything still "running" from a previous process is dead now.
         store.x("UPDATE jobs SET status='lost' WHERE status IN ('queued','running')")
+        store.x("DELETE FROM jobs WHERE created < ?", (time.time() - 30 * 86400,))  # keep 30 days of job output
 
     def submit(self, server, kind, title, script, user, timeout=3600, on_done=None, stored_script=None):
         """stored_script: what to save in the DB instead of the real script (to keep secrets out)."""

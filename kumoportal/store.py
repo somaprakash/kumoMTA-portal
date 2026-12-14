@@ -58,6 +58,12 @@ CREATE TABLE IF NOT EXISTS jobs (
     finished REAL,
     created_by TEXT NOT NULL DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS public_links (
+    server_id INTEGER PRIMARY KEY,
+    token TEXT NOT NULL UNIQUE,
+    created REAL NOT NULL,
+    created_by TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS audit (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts REAL NOT NULL,

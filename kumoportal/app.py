@@ -7,6 +7,7 @@ import json
 import mimetypes
 import os
 import re
+import secrets
 import socket
 import ssl
 import subprocess
@@ -24,7 +25,7 @@ from .secretbox import SecretBox
 from .store import Store, hash_password, verify_password
 
 STATIC_DIR = os.path.join(os.path.dirname(__file__), "static")
-VERSION = "1.4.4"
+VERSION = "1.4.5"
 EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
 HOST_RE = re.compile(r"^[A-Za-z0-9.:_-]{1,253}$")
 USER_RE = re.compile(r"^[a-z_][a-z0-9_.-]{0,31}$")
@@ -123,6 +124,7 @@ class Portal:
         self.box = SecretBox(self.data_dir)
         self.login_failures = {}
         self.routes = []
+        self._public_cache = {}
         self._register()
 
     # -- SSH identity of the portal --------------------------------------
@@ -138,6 +140,23 @@ class Portal:
                 return None, f"ssh-keygen unavailable: {e}"
         with open(key + ".pub") as f:
             return key, f.read().strip()
+
+    def _maillog_data(self, s, date, find, prov, limit, tz):
+        """Read one day of KumoMTA delivery logs on the server (recipients always masked)."""
+        code, out = Executor(s, self.data_dir).run(scripts.maillog(date, find, prov, limit, tz), timeout=180)
+        line = (out.strip().splitlines() or [""])[-1]
+        try:
+            data = json.loads(line)
+        except ValueError:
+            raise HttpError(502, "Could not read logs on the server:\n" + out[-1500:])
+        if data.get("error"):
+            raise HttpError(502, data["error"])
+        ipmap = {x["name"]: x["source_address"] for x in s["config"].get("sources", [])}
+        for row in data["rows"]:
+            row["ip"] = ipmap.get(row["source"], row["source"])
+            row["to"] = mask_email(row.get("to", ""))  # recipients are always masked
+        data["ip_of"] = ipmap
+        return data
 
     # -- routing ---------------------------------------------------------
     def route(self, method, pattern, role="viewer"):
@@ -387,20 +406,65 @@ class Portal:
                 tz = max(-840, min(840, int(req.query.get("tz", ""))))
             except ValueError:
                 tz = None
-            code, out = Executor(s, self.data_dir).run(scripts.maillog(date, find, prov, limit, tz), timeout=180)
-            line = (out.strip().splitlines() or [""])[-1]
+            return self._maillog_data(s, date, find, prov, limit, tz)
+
+        # ---- public, read-only live log link (no login; secret key in the URL) ----
+        @r("GET", S + "/public-link", role="admin")
+        def public_link_get(req, user, sid):
+            self._server(sid)
+            row = self.store.q("SELECT token, created, created_by FROM public_links WHERE server_id=?", (int(sid),))
+            return dict(row[0]) if row else {"token": None}
+
+        @r("POST", S + "/public-link", role="admin")
+        def public_link_set(req, user, sid):
+            s = self._server(sid)
+            action = (req.json().get("action") or "").strip()
+            if action not in ("enable", "regenerate", "disable"):
+                raise HttpError(400, "action must be enable, regenerate or disable")
+            row = self.store.q("SELECT token FROM public_links WHERE server_id=?", (int(sid),))
+            if action == "disable":
+                self.store.x("DELETE FROM public_links WHERE server_id=?", (int(sid),))
+            elif action == "regenerate" or not row:
+                self.store.x("INSERT OR REPLACE INTO public_links (server_id, token, created, created_by) VALUES (?,?,?,?)",
+                             (int(sid), secrets.token_urlsafe(24), time.time(), user["username"]))
+            self._public_cache.clear()
+            self.store.audit(user["username"], f"public_link.{action}", {"server": s["name"]})
+            return public_link_get(req, user, sid)
+
+        @r("GET", "/api/public/live", role=None)
+        def public_live(req, user):
+            key = (req.query.get("key") or "")[:100]
+            row = self.store.q("SELECT server_id FROM public_links WHERE token=?", (key,)) if len(key) >= 20 else []
+            if not row:
+                raise HttpError(404, "This link is not valid or has been switched off.")
+            s = self._server(str(row[0]["server_id"]))
+            date = req.query.get("date") or time.strftime("%Y-%m-%d")
+            if not re.match(r"^\d{4}-\d{2}-\d{2}$", date):
+                raise HttpError(400, "Invalid date")
+            prov_key = req.query.get("provider") or ""
             try:
-                data = json.loads(line)
+                tz = max(-840, min(840, int(req.query.get("tz", ""))))
             except ValueError:
-                raise HttpError(502, "Could not read logs on the server:\n" + out[-1500:])
-            if data.get("error"):
-                raise HttpError(502, data["error"])
-            ipmap = {x["name"]: x["source_address"] for x in s["config"].get("sources", [])}
-            for row in data["rows"]:
-                row["ip"] = ipmap.get(row["source"], row["source"])
-                row["to"] = mask_email(row.get("to", ""))  # recipients are always masked
-            data["ip_of"] = ipmap
-            return data
+                tz = None
+            ck = (s["id"], date, prov_key, tz)
+            hit = self._public_cache.get(ck)
+            if hit and time.time() - hit[0] < 20:  # many viewers / fast refresh -> read the logs at most every 20 s
+                return hit[1]
+            data = self._maillog_data(s, date, "", PROVIDERS.get(prov_key, []), 300, tz)
+            ipmap = data.get("ip_of", {})
+            out = {
+                "server": s["name"], "date": date, "totals": data.get("totals", {}),
+                "by_ip": [{"ip": ipmap.get(k, k), **v} for k, v in (data.get("by_source") or {}).items()],
+                # only what a log viewer needs: no source names, EHLO, hostnames or full recipients
+                "rows": [{"ts": r.get("ts", ""), "ip": r.get("ip", ""), "from": r.get("from", ""), "to": r.get("to", ""),
+                          "action": r.get("action", ""), "report": r.get("report", "")}
+                         for r in data.get("rows", []) if r.get("action") != "received"][:200],
+                "generated": time.time(),
+            }
+            if len(self._public_cache) > 50:
+                self._public_cache.clear()
+            self._public_cache[ck] = (time.time(), out)
+            return out
 
         @r("GET", S + "/monitor")
         def monitor(req, user, sid):
@@ -1003,6 +1067,8 @@ def make_handler(portal: Portal, secure_cookie: bool):
                 self._raw = self.rfile.read(n) if n > 0 else b""
             url = urlparse(self.path)
             self.query = {k: v[0] for k, v in parse_qs(url.query).items()}
+            if url.path.rstrip("/") == "/live_logView":  # public read-only log page (data needs ?key=)
+                return self._static("/live.html", {"X-Robots-Tag": "noindex, nofollow"})
             if not url.path.startswith("/api/"):
                 return self._static(url.path)
             cookies = http.cookies.SimpleCookie(self.headers.get("Cookie", ""))
@@ -1036,7 +1102,7 @@ def make_handler(portal: Portal, secure_cookie: bool):
                 traceback.print_exc()
                 self._send(500, {"error": "Internal error - see portal logs"})
 
-        def _static(self, path):
+        def _static(self, path, extra=None):
             if path in ("", "/"):
                 path = "/index.html"
             full = os.path.realpath(os.path.join(STATIC_DIR, path.lstrip("/")))
@@ -1046,7 +1112,7 @@ def make_handler(portal: Portal, secure_cookie: bool):
                 data = f.read()
             ctype = mimetypes.guess_type(full)[0] or "application/octet-stream"
             self._send(200, data, ctype, {
-                "Content-Security-Policy": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:"})
+                "Content-Security-Policy": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:", **(extra or {})})
 
         def do_GET(self):
             self._dispatch("GET")

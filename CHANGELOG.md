@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.4.5 — 2026-12-15
+
+- **Public log link (no login):** Live monitor → 🔗 Public link creates `/live_logView?key=<secret>`, a read-only page with totals, per-IP relayed / delayed / failed and the latest deliveries (recipients masked, no source names / hostnames / settings). Auto refresh, date and provider filter. Regenerate or switch off any time; logs are read at most every 20 s however many people watch.
+
 ## 1.4.4 — 2026-12-07
 
 - **Import existing DKIM key** (Domains → Import existing key…): paste the private key of a domain that already sends elsewhere; checked with openssl (RSA / Ed25519), installed as kumod mode 600, old key backed up, DNS record shown; never stored in the DB or job history.

@@ -2,7 +2,7 @@
 /* KumoPortal single-page UI - no build step, no external dependencies. */
 
 const $app = document.getElementById('app');
-const UI_VERSION = '1.4.4';
+const UI_VERSION = '1.4.5';
 let ME = null;
 const S = { server: null, cfg: null, saved: '', dirty: false, errors: '', ptr: {}, preview: null, showDiff: true, history: [] };
 
@@ -1759,11 +1759,43 @@ async function renderLive(sid) {
         h('input', { type: 'date', value: L.date, max: today(), onchange: (e) => { if (e.target.value) { L.date = e.target.value; arm(); load(); } } }),
         h('select', { title: 'Auto refresh (only for today)', onchange: (e) => { L.every = +e.target.value; arm(); } },
           [[0, 'Auto refresh: off'], [15, 'every 15 s'], [30, 'every 30 s'], [60, 'every 60 s']].map(([v, l]) => h('option', { value: v, selected: L.every === v }, l))),
-        h('button', { class: 'pbtn orange', onclick: load }, '⟳ Refresh'))),
+        h('button', { class: 'pbtn orange', onclick: load }, '⟳ Refresh'),
+        isAdmin() ? h('button', { class: 'pbtn', onclick: () => publicLinkDialog(sid) }, '🔗 Public link') : null)),
     h('div', { class: 'pmc-body' }, box));
   arm();
   draw();
   load();
+}
+
+// Public read-only log link: anyone with the link sees this server's live log (no login), nothing else
+async function publicLinkDialog(sid) {
+  const body = h('div', {});
+  const dlg = modal('Public log link (no login)', body);
+  const urlOf = (t) => `${location.origin}/live_logView?key=${t}`;
+  const set = async (action) => {
+    if (action === 'regenerate' && !confirm('Make a new link? The old link stops working immediately.')) return;
+    if (action === 'disable' && !confirm('Switch the public link off? Anyone using it loses access immediately.')) return;
+    draw(await act(() => api('POST', `/api/servers/${sid}/public-link`, { action })));
+  };
+  const draw = (r) => {
+    if (!r) return;
+    body.replaceChildren(
+      h('p', { class: 'help' }, 'A read-only page with this server\'s live delivery log: totals, per-IP relayed / delayed / failed and the latest deliveries (recipients masked). It shows nothing else - no settings, passwords, hostnames or queue actions - and needs no login. Anyone who has the link can see it, so share it only with people you trust. Regenerate or switch it off at any time.'),
+      r.token
+        ? h('div', {},
+          h('div', { class: 'row', style: 'gap:6px;margin:10px 0' },
+            h('input', { value: urlOf(r.token), readonly: true, style: 'flex:1;font-family:monospace;font-size:12px', onclick: (e) => e.target.select() }),
+            h('button', { onclick: async () => { await navigator.clipboard.writeText(urlOf(r.token)).catch(() => {}); toast('Link copied'); } }, 'Copy'),
+            h('a', { class: 'btn', href: urlOf(r.token), target: '_blank', rel: 'noopener noreferrer' }, 'Open')),
+          h('p', { class: 'small muted' }, `Created ${fmt(r.created)} by ${r.created_by}. Behind Apache/nginx on 443 the link has no port, e.g. https://panel.example.com/live_logView?key=…`),
+          h('div', { class: 'row', style: 'gap:6px' },
+            h('button', { onclick: () => set('regenerate') }, 'Regenerate link'),
+            h('button', { class: 'danger', onclick: () => set('disable') }, 'Switch off')))
+        : h('div', { class: 'row', style: 'gap:6px;margin-top:10px' }, h('span', { class: 'badge' }, 'off'),
+          h('button', { class: 'primary', onclick: () => set('enable') }, 'Create public link')));
+  };
+  draw(await act(() => api('GET', `/api/servers/${sid}/public-link`)));
+  return dlg;
 }
 
 function liveBody(L) {

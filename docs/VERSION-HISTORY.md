@@ -21,6 +21,7 @@ git checkout v1.2.1          # look at (or run) an old version
 | 1.4.2 | 7 Dec 2026 | Ports & IPs card with "Test all ports" |
 | 1.4.3 | 7 Dec 2026 | PMTA-style queue tables, Domains page, EHLO/rDNS hidden from stats |
 | 1.4.4 | 7 Dec 2026 | Import an existing DKIM key, Security check, full documentation |
+| 1.4.5 | 15 Dec 2026 | Public read-only log link (`/live_logView`) without login |
 
 ---
 
@@ -180,3 +181,21 @@ git checkout v1.2.1          # look at (or run) an old version
   * DKIM key and portal file permissions.
 * **Documentation:** a detailed user guide, a how-it-works explanation, server requirements and limits, security hardening, cron jobs, IP warm-up, a developer guide, version history, credits and one combined PDF.
 * **Git history** now has one commit and one tag per version.
+
+## 1.4.5: public log link without login
+
+**The problem:** some people need to watch the delivery log (a client, a team member), but they should not get a portal login, and a link like `https://server:8090/#/live/1` always asks for one.
+
+**What changed:**
+
+* **Live monitor → 🔗 Public link → Create public link** makes a secret link: `https://<portal>/live_logView?key=<random 32 characters>`.
+* The page shows only:
+  * totals (received / relayed / delayed / failed / rate);
+  * the **per-IP** table;
+  * the **latest deliveries**, with recipients masked.
+
+  It also has auto refresh, a date picker and a provider filter.
+* It shows **nothing else**: no settings, passwords, source names, hostnames, queue actions or other servers. It cannot change anything.
+* **Regenerate** gives a new key, and the old link stops working at once. **Switch off** disables it.
+* However many people watch, the server reads the logs at most once every 20 seconds.
+* Behind Apache or nginx on port 443, the link has no port (see the user guide, section 14).

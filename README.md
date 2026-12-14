@@ -31,7 +31,7 @@ The portal writes KumoMTA's policy files for you and runs the commands on the se
 | [docs/VERSION-HISTORY.md](docs/VERSION-HISTORY.md) | Everyone | Every version explained: problem, change, how to use (Git tags `v1.1.0` … `v1.4.4`) |
 | [CHANGELOG.md](CHANGELOG.md) | Everyone | Short technical list of changes |
 
-## Features (v1.4.4)
+## Features (v1.4.5)
 
 | Area | What you get |
 |---|---|
@@ -41,7 +41,7 @@ The portal writes KumoMTA's policy files for you and runs the commands on the se
 | Ports & IPs | Shows which port accepts what (25 / 587 / 2525…), the TLS certificate and the firewall state. **Test all ports** logs in as every user on every port |
 | Domains | Domains you have added and the mail sent from each, DKIM key generation or **import of an existing private key**, SPF/DKIM/DMARC check, and a warning for domains sending without DKIM |
 | Monitor | PMTA-style accounting log with recipients masked, queue tables (D/T/C/Q explained), pause / resume / delete / restart, and stats per IP and per domain |
-| Live monitor | Per-IP relayed / delayed / failed counts with auto refresh |
+| Live monitor | Per-IP relayed / delayed / failed counts with auto refresh, plus a **public read-only link** (`/live_logView?key=…`) that needs no login |
 | Safety | Staged validation, restart only when needed, auto rollback, deploy lock, **KUMO Force restart**, **Config check** |
 | Housekeeping | Nightly log cleanup cron (default: keep 3 days), Let's Encrypt certificate with auto-renew, **Security check** (OpenSSH CVEs, firewall, open relay) |
 

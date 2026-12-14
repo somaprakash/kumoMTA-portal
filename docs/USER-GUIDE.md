@@ -1,4 +1,4 @@
-# KumoPortal user guide (v1.4.4)
+# KumoPortal user guide (v1.4.5)
 
 This guide explains every screen of KumoPortal, in the order you normally use them: from installing the portal to sending mail and watching it go out.
 
@@ -284,6 +284,34 @@ A separate page in the sidebar. It shows totals and a per-IP table (relayed / de
 
 * **Auto refresh** can be off, 15, 30 or 60 seconds. It works only for today and pauses while the browser tab is hidden.
 * The date picker works in your own timezone.
+
+### Public log link (no login)
+
+To share the live log with someone who should not have a portal login, use **Live monitor → 🔗 Public link → Create public link**. You get a secret link:
+
+```
+https://<your-portal>/live_logView?key=gzsj0NfCuRh63w12pVMYgf3UXbE_a7vj
+```
+
+* The page shows totals, the per-IP table and the latest deliveries (recipients masked), with auto refresh, date and provider filters. Nothing else can be seen or changed.
+* Anyone with the link can open it, so share it carefully. **Regenerate** (the old link stops working) or **Switch off** at any time.
+* **Link without a port:** put Apache or nginx in front of the portal on port 443 and proxy everything to `https://127.0.0.1:8090`. The link then becomes `https://panel.example.com/live_logView?key=…`. Apache example:
+
+```apache
+<VirtualHost *:443>
+    ServerName panel.example.com
+    SSLEngine on
+    SSLCertificateFile    /etc/letsencrypt/live/panel.example.com/fullchain.pem
+    SSLCertificateKeyFile /etc/letsencrypt/live/panel.example.com/privkey.pem
+    SSLProxyEngine on
+    SSLProxyVerify none
+    SSLProxyCheckPeerName off
+    SSLProxyCheckPeerCN off
+    ProxyPreserveHost On
+    ProxyPass        / https://127.0.0.1:8090/
+    ProxyPassReverse / https://127.0.0.1:8090/
+</VirtualHost>
+```
 
 ## 15. KUMO Force restart and Config check
 

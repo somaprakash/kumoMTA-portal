@@ -341,5 +341,15 @@ class OpsScriptTests(unittest.TestCase):
         self.assertIn("DKIM_PUB=", sc)
 
 
+class PublicLinkTests(unittest.TestCase):
+    def test_public_links_table(self):
+        import tempfile
+        from kumoportal.store import Store
+        d = tempfile.mkdtemp()
+        st = Store(os.path.join(d, "t.db"))
+        st.x("INSERT INTO public_links (server_id, token, created, created_by) VALUES (1, 'abc', 0, 'admin')")
+        self.assertEqual(st.q("SELECT server_id FROM public_links WHERE token='abc'")[0]["server_id"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

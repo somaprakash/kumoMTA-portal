@@ -1,0 +1,12 @@
+# Apache: pretty links  /live_logView/mainIp=203.0.113.10,203.0.113.11
+Options -Indexes
+DirectoryIndex index.php
+<IfModule mod_rewrite.c>
+    RewriteEngine On
+    RewriteRule ^mainIp=([^/]+)/?$ index.php?ips=$1 [L,QSA]
+</IfModule>
+# never serve the library or config files directly
+<FilesMatch "^(config\.php|.*\.md)$">
+    Require all denied
+</FilesMatch>
+RedirectMatch 404 /lib/

@@ -1,5 +1,11 @@
 # Changelog
 
+## live_logView 1.0 — 2026-12-15
+
+- New stand-alone **PHP + HTML + Tailwind + JS** live delivery log in `live_logView/`: `/live_logView/` (all IPs) or `/live_logView/mainIp=IP1,IP2,...` (any number of IPs), no login, optional access key.
+- Every SMTP reply is classified into **PowerMTA bounce categories** (bad-mailbox, spam-related, policy-related, rate-limited, …) with what it means and what to do; "Errors by category" table, click to filter.
+- Totals, per-IP table, latest deliveries (recipients masked), auto refresh, date and provider filter, 15 s cache.
+
 ## 1.4.5 — 2026-12-15
 
 - **Public log link (no login):** Live monitor → 🔗 Public link creates `/live_logView?key=<secret>`, a read-only page with totals, per-IP relayed / delayed / failed and the latest deliveries (recipients masked, no source names / hostnames / settings). Auto refresh, date and provider filter. Regenerate or switch off any time; logs are read at most every 20 s however many people watch.

@@ -1,0 +1,10 @@
+# nginx: put inside your  server { ... }  block (PHP-FPM socket path may differ)
+location /live_logView/ {
+    index index.php;
+    rewrite ^/live_logView/mainIp=([^/]+)/?$ /live_logView/index.php?ips=$1 last;
+    location ~ ^/live_logView/(lib/|config\.php|.*\.md$) { deny all; }
+    location ~ \.php$ {
+        include snippets/fastcgi-php.conf;
+        fastcgi_pass unix:/run/php/php-fpm.sock;
+    }
+}

@@ -26,6 +26,7 @@ The portal writes KumoMTA's policy files for you and runs the commands on the se
 | [docs/SERVER-FILES-AND-CRON.md](docs/SERVER-FILES-AND-CRON.md) | Admins | Every cron job, service, file and folder the portal creates on the server |
 | [docs/DEVELOPER-GUIDE.md](docs/DEVELOPER-GUIDE.md) | Developers | Architecture, code map, how to add a feature, tests, Git workflow and releases |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Developers | Short rules for branches, commits, pull requests and versions |
+| [live_logView/README.md](live_logView/README.md) | Admins | Stand-alone PHP + Tailwind live delivery log (`/live_logView/mainIp=…`) with PowerMTA error categories, no login |
 | [CREDITS.md](CREDITS.md) | Everyone | Projects and ideas this portal builds on |
 | [docs/KumoPortal-Guide.pdf](docs/KumoPortal-Guide.pdf) | Everyone | All of the above as one PDF |
 | [docs/VERSION-HISTORY.md](docs/VERSION-HISTORY.md) | Everyone | Every version explained: problem, change, how to use (Git tags `v1.1.0` … `v1.4.4`) |

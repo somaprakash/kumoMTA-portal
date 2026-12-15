@@ -9,6 +9,7 @@
 - **New: Firewall tab.** Opens SSH (detected), the SMTP ports, 80 and 443 in one click, blocks the rest and turns on ufw/firewalld.
 - **Deploy fixes TLS automatically:** certificate paths under /etc/letsencrypt are copied to /opt/kumomta/etc/tls (owned by kumod) with a renewal hook, and the paths are switched.
 - Deploy and Config check warn when relay_hosts has a range wider than one IP (open-relay risk).
+- All fixes with cause and what to do: [docs/FIXES.md](docs/FIXES.md).
 - Config check also tells you when `kumod` cannot read the TLS key/certificate. Let's Encrypt stops/starts Apache around certbot and copies the certificate to `/opt/kumomta/etc/tls/`.
 
 

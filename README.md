@@ -103,6 +103,10 @@ Untick anything you don't want, add extra ports if needed (`2525, 53/udp`), and 
 * **Let's Encrypt for SMTP (button in SMTP Users):** briefly stops Apache while certbot runs in standalone mode, then starts it again. Certificates are copied to `/opt/kumomta/etc/tls/` so `kumod` can read them.
 * **Requirements:** PHP ≥ 8.1 with `pdo_sqlite`, `openssl`, `mbstring`.
 
+## Fixes applied
+
+See **[docs/FIXES.md](docs/FIXES.md)** for each problem found on a live server (TLS key permission, open relay range, port 80 for Let's Encrypt, portal port, firewall) and how the portal fixes it now.
+
 ## Credits
 
 See [CREDITS.md](CREDITS.md). Warm-up guide: [docs/WARMUP.md](docs/WARMUP.md).

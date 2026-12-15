@@ -3,6 +3,7 @@
 A PowerMTA-style web control panel for [KumoMTA](https://kumomta.com), rebuilt with **PHP, HTML, CSS and JavaScript only** (no Python, no Rust, no separate port).
 
 * Opens at **`http(s)://<your-server>/kumoportal/`**. Apache serves it on 80/443, so no `:8090` is needed.
+* The no-login live log is served by the same Apache + PHP at **`http(s)://<your-server>/live_logView/`** and **`/live_logView/mainIp=IP1,IP2,…`**.
 * Every screen from the 1.4.x portal is here: servers, IPs, pools, SMTP users, domains / DKIM, bounce domains, traffic shaping, listeners and settings, deploy with diff and rollback, console, jobs, live monitor, the PMTA-style live delivery log with a public link, KUMO force restart, config check, port check, Let's Encrypt, and log retention.
 * **New in 2.0: the IP tunnel tab.** Put IPs in the box, choose the network device (e.g. `ens3`), then click **Tunnel** (add) or **Detunnel** (remove).
 
@@ -22,7 +23,8 @@ The installer does the following:
 2. Copies the app to `/opt/kumoportal`. Only `/opt/kumoportal/public` is reachable from the web.
 3. Uses the data folder `/var/lib/kumoportal`, owned by `www-data`. This is the **same database the 1.x Python portal used**, so your servers, users, SMTP passwords and versions carry over. The old `kumoportal` Python service is stopped and disabled.
 4. Starts `kumoportal-worker.service`. This is a small PHP program running as root that executes the portal's jobs (deploy, restarts, IP tunnel, and so on).
-5. Enables the Apache config `/etc/apache2/conf-available/kumoportal.conf` (`Alias /kumoportal`).
+5. Enables the Apache config `/etc/apache2/conf-available/kumoportal.conf`, with `Alias /kumoportal` and `Alias /live_logView`.
+6. Gives Apache (`www-data`) read-only access to `/var/log/kumomta` and `sources.toml` with `setfacl`, so live_logView can read the logs. Run `install.sh` again if KumoMTA is installed later.
 
 It prints the first admin password and the portal's SSH public key at the end.
 

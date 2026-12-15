@@ -6,6 +6,7 @@
 - Same database and data folder as 1.x (`/var/lib/kumoportal`): servers, users, SMTP passwords, versions and the public link keep working. Generated KumoMTA files are byte-for-byte the same as 1.4.5 (`php tests/run.php`).
 - Root jobs run by `kumoportal-worker` (PHP CLI). Server-side helpers (log reader, SMTP / port tests, suspension resume) are PHP.
 - **New: IP tunnel tab.** Tunnel (add) or detunnel (remove) IPs on a chosen network device. Kept after reboot by `kumoportal-ips.service`, main / SSH IP protected.
+- **live_logView on Apache + PHP:** `install.sh` now serves `/live_logView/` and `/live_logView/mainIp=IP1,IP2` through Apache (Alias + rewrite) and gives `www-data` read-only access to the KumoMTA logs (setfacl).
 - **New: Firewall tab.** Opens SSH (detected), the SMTP ports, 80 and 443 in one click, blocks the rest and turns on ufw/firewalld.
 - **Deploy fixes TLS automatically:** certificate paths under /etc/letsencrypt are copied to /opt/kumomta/etc/tls (owned by kumod) with a renewal hook, and the paths are switched.
 - Deploy and Config check warn when relay_hosts has a range wider than one IP (open-relay risk).

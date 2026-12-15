@@ -31,6 +31,10 @@ It has auto refresh (15, 30 or 60 seconds), a date picker (in the viewer's timez
 
 ## Install (Apache, on the KumoMTA server)
 
+**With KumoPortal (branch `php-ported-version`):** nothing to do. `sudo bash install.sh` copies this folder to `/opt/kumoportal/live_logView`, adds `Alias /live_logView` with the `mainIp=` rewrite to Apache, and runs the `setfacl` lines below. Settings stay in `/opt/kumoportal/live_logView/config.php`, which is kept on upgrade.
+
+**Without the portal (manual):**
+
 ```bash
 sudo apt install -y apache2 php libapache2-mod-php zstd acl
 sudo cp -r live_logView /var/www/html/

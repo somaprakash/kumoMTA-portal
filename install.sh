@@ -12,13 +12,14 @@ DATA=/var/lib/kumoportal
 echo "==> Installing Apache + PHP"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
-apt-get install -y -qq apache2 php libapache2-mod-php php-cli php-sqlite3 php-mbstring zstd openssh-client openssl >/dev/null
+apt-get install -y -qq apache2 php libapache2-mod-php php-cli php-sqlite3 php-mbstring zstd acl openssh-client openssl >/dev/null
 a2enmod rewrite headers >/dev/null
 
 echo "==> Copying the portal to $APP"
 rm -rf "$APP.new" && mkdir -p "$APP.new"
-cp -r "$SRC"/{public,src,remote,worker,bin,config.php} "$APP.new"/
+cp -r "$SRC"/{public,src,remote,worker,bin,config.php,live_logView} "$APP.new"/
 [ -f "$APP/config.php" ] && cp "$APP/config.php" "$APP.new/config.php"   # keep your settings on upgrade
+[ -f "$APP/live_logView/config.php" ] && cp "$APP/live_logView/config.php" "$APP.new/live_logView/config.php"
 rm -rf "$APP" && mv "$APP.new" "$APP"
 chown -R root:root "$APP" && chmod -R go-w "$APP"
 
@@ -39,6 +40,16 @@ if [ "${1:-}" = "--reset-admin-password" ]; then
   echo "    new admin password: $NEW"
 fi
 
+echo "==> live_logView: let Apache (www-data) READ the KumoMTA logs and sources"
+if [ -d /var/log/kumomta ]; then
+  setfacl -R -m u:www-data:rX /var/log/kumomta && setfacl -d -m u:www-data:rX /var/log/kumomta
+  for d in /opt/kumomta /opt/kumomta/etc /opt/kumomta/etc/policy; do [ -d "$d" ] && setfacl -m u:www-data:rX "$d"; done
+  [ -f /opt/kumomta/etc/policy/sources.toml ] && setfacl -m u:www-data:r /opt/kumomta/etc/policy/sources.toml
+  echo "    OK (read-only access, also for new log files)"
+else
+  echo "    KumoMTA is not installed yet - run install.sh again after installing KumoMTA, so live_logView can read the logs"
+fi
+
 echo "==> Root worker (runs the portal's jobs)"
 cp "$SRC/worker/kumoportal-worker.service" /etc/systemd/system/
 systemctl daemon-reload
@@ -56,6 +67,7 @@ command -v ufw >/dev/null && ufw status | grep -q active && { ufw allow 80/tcp >
 IP=$(ip -4 route get 1.1.1.1 2>/dev/null | grep -oP 'src \K[0-9.]+' || hostname -I | awk '{print $1}')
 echo
 echo "==> Done. Open:  http://$IP/kumoportal/"
+echo "    Live log:    http://$IP/live_logView/   or   http://$IP/live_logView/mainIp=IP1,IP2"
 [ -f "$DATA/initial_admin_password.txt" ] && echo "    First login: admin / $(cat "$DATA/initial_admin_password.txt")  (change it in Portal settings)"
 echo "    Worker:      systemctl status kumoportal-worker"
 echo "    Portal SSH public key (add to remote servers' /root/.ssh/authorized_keys):"

@@ -63,8 +63,13 @@ final class LogReader
     public function read(string $date, int $tzMin, array $ips, string $provider): array
     {
         $dir = rtrim($this->cfg['log_dir'], '/');
-        if (!is_dir($dir) || !is_readable($dir)) {
-            throw new RuntimeException("Cannot read $dir - give the web server read access (see README: setfacl).");
+        if (!is_dir($dir) && !file_exists($dir) && is_readable(dirname($dir))) {
+            throw new RuntimeException("$dir does not exist yet - KumoMTA has not written any delivery log. Send a test mail, or check log_dir in config.php.");
+        }
+        if (!is_dir($dir) || !is_readable($dir) || !is_executable($dir)) {
+            $u = function_exists('posix_geteuid') ? (posix_getpwuid(posix_geteuid())['name'] ?? 'www-data') : 'www-data';
+            throw new RuntimeException("Cannot read $dir - the web server user ($u) has no read access. Fix on the server: "
+                . "sudo setfacl -R -m u:$u:rX $dir && sudo setfacl -d -m u:$u:rX $dir   (or click Deploy in KumoPortal / run install.sh again - both do this)");
         }
         $tz = new DateTimeZone(sprintf('%+03d:%02d', intdiv($tzMin, 60), abs($tzMin) % 60));
         $day = DateTimeImmutable::createFromFormat('!Y-m-d', $date, $tz);

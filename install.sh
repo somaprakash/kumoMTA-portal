@@ -41,15 +41,18 @@ if [ "${1:-}" = "--reset-admin-password" ]; then
 fi
 
 echo "==> live_logView: let Apache (www-data) READ the KumoMTA logs and sources"
+if [ ! -d /var/log/kumomta ] && id kumod >/dev/null 2>&1; then
+  mkdir -p /var/log/kumomta && chown kumod:kumod /var/log/kumomta
+fi
 if [ -d /var/log/kumomta ]; then
   setfacl -R -m u:www-data:rX /var/log/kumomta && setfacl -d -m u:www-data:rX /var/log/kumomta
   for d in /opt/kumomta /opt/kumomta/etc /opt/kumomta/etc/policy; do [ -d "$d" ] && setfacl -m u:www-data:rX "$d"; done
   [ -f /opt/kumomta/etc/policy/sources.toml ] && setfacl -m u:www-data:r /opt/kumomta/etc/policy/sources.toml
-  echo "    OK (read-only access, also for new log files)"
+  if sudo -u www-data test -r /var/log/kumomta -a -x /var/log/kumomta; then echo "    OK - www-data can read /var/log/kumomta (also new log files)"
+  else echo "    WARNING: www-data still cannot read /var/log/kumomta - check: ls -ld /var/log /var/log/kumomta; getfacl /var/log/kumomta"; fi
 else
-  echo "    KumoMTA is not installed yet - run install.sh again after installing KumoMTA, so live_logView can read the logs"
+  echo "    KumoMTA is not installed yet - the portal's Install / Deploy gives this access automatically later"
 fi
-
 echo "==> Root worker (runs the portal's jobs)"
 cp "$SRC/worker/kumoportal-worker.service" /etc/systemd/system/
 systemctl daemon-reload

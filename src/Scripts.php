@@ -12,6 +12,24 @@ final class Scripts
 {
     public const KUMOD = '/opt/kumomta/sbin/kumod';
     public const KCLI = '/opt/kumomta/sbin/kcli';
+    /**
+     * live_logView / the portal run as www-data (Apache). KumoMTA's logs belong to kumod, so give
+     * www-data READ access (also for log files created later). Safe to run again and again.
+     */
+    public const LOG_ACL = <<<'SH'
+if id www-data >/dev/null 2>&1; then
+  command -v setfacl >/dev/null 2>&1 || { apt-get install -y -qq acl >/dev/null 2>&1 || dnf install -y -q acl >/dev/null 2>&1; }
+  if [ ! -d /var/log/kumomta ] && id kumod >/dev/null 2>&1; then mkdir -p /var/log/kumomta && chown kumod:kumod /var/log/kumomta; fi
+  if [ -d /var/log/kumomta ]; then
+    setfacl -R -m u:www-data:rX /var/log/kumomta 2>/dev/null
+    setfacl -d -m u:www-data:rX /var/log/kumomta 2>/dev/null
+    for d in /opt/kumomta /opt/kumomta/etc /opt/kumomta/etc/policy; do [ -d "$d" ] && setfacl -m u:www-data:rX "$d" 2>/dev/null; done
+    [ -f /opt/kumomta/etc/policy/sources.toml ] && setfacl -m u:www-data:r /opt/kumomta/etc/policy/sources.toml 2>/dev/null
+    echo "==> Log read access for the web server (live_logView): OK"
+  fi
+fi
+SH;
+
     public const PREAMBLE = <<<'SH'
 set -uo pipefail
 export DEBIAN_FRONTEND=noninteractive
@@ -70,6 +88,7 @@ SH;
         $k = self::KUMOD;
         $pf = $stopPostfix ? "systemctl disable --now postfix 2>/dev/null && echo '==> Stopped postfix (port 25)'" : '';
         $ts = $tsa ? 'systemctl enable --now kumo-tsa-daemon' : '';
+        $acl = self::LOG_ACL;
         return self::PREAMBLE . <<<SH
 set -e
 PKG=kumomta
@@ -79,7 +98,7 @@ case "\$ID" in
   ubuntu|debian)
     MAJOR="\${VERSION_ID%%.*}"
     apt-get update -y
-    apt-get install -y curl gnupg ca-certificates openssl zstd php-cli
+    apt-get install -y curl gnupg ca-certificates openssl zstd php-cli acl
     curl -fsSL "https://openrepo.kumomta.com/kumomta-ubuntu-\$MAJOR/public.gpg" | gpg --yes --dearmor -o /usr/share/keyrings/kumomta.gpg
     chmod 644 /usr/share/keyrings/kumomta.gpg
     curl -fsSL "https://openrepo.kumomta.com/files/kumomta-ubuntu\$MAJOR.list" > /etc/apt/sources.list.d/kumomta.list
@@ -87,12 +106,12 @@ case "\$ID" in
     apt-get install -y "\$PKG"
     ;;
   rocky|rhel|almalinux|centos|ol)
-    dnf -y install dnf-plugins-core openssl zstd php-cli
+    dnf -y install dnf-plugins-core openssl zstd php-cli acl
     dnf config-manager --add-repo "https://openrepo.kumomta.com/files/kumomta-rocky.repo"
     dnf -y install "\$PKG"
     ;;
   amzn)
-    dnf -y install dnf-plugins-core openssl zstd php-cli
+    dnf -y install dnf-plugins-core openssl zstd php-cli acl
     dnf config-manager --add-repo "https://openrepo.kumomta.com/files/kumomta-amazon2023.repo"
     dnf -y install "\$PKG"
     ;;
@@ -106,6 +125,7 @@ $ts
 sleep 2
 echo "==> Installed: \$($k --version 2>/dev/null | head -1)"
 systemctl --no-pager status kumomta | head -15
+$acl
 
 SH;
     }
@@ -163,6 +183,7 @@ SH;
         $stageS = implode("\n", $stage);
         $instS = implode("\n", $inst);
         $mode = q($restart);
+        $acl = self::LOG_ACL;
         return self::PREAMBLE . <<<SH
 POLICY=$P
 if [ ! -x $K ]; then echo "ERROR: KumoMTA is not installed on this host. Run Install first."; exit 3; fi
@@ -250,6 +271,7 @@ else
   fi
 fi
 ls -1t /opt/kumomta/etc/policy-backups | tail -n +21 | while read -r d; do rm -rf "/opt/kumomta/etc/policy-backups/\$d"; done
+$acl
 echo "DEPLOY_OK"
 
 SH;

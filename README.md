@@ -75,6 +75,24 @@ Go to **Server → IP tunnel**.
 
 Your hosting provider must route the IPs to the server. Then use **IPs → Discover IPs**, tick them, and **Deploy**.
 
+## Firewall (one click)
+
+Go to **Server → Firewall**. The tab shows whether ufw or firewalld is active, the current rules, and the ports this server needs:
+
+* SSH: detected on the server, always opened first, so you can't lock yourself out.
+* The SMTP listener ports from your config (25, 587, …).
+* 80 and 443 for the portal and Let's Encrypt.
+
+Untick anything you don't want, add extra ports if needed (`2525, 53/udp`), and click **Set up firewall**. All rules are added at once, other incoming traffic is blocked, and the firewall is turned on (ufw is installed if missing; firewalld is used if it is already running). The KumoMTA API on port 8000 and TSA on port 8008 stay closed to the outside.
+
+## Automatic fixes on Deploy
+
+* **TLS key not readable:** if SMTP Users still points at `/etc/letsencrypt/live/<domain>/…`, Deploy does three things:
+  * copies the certificate to `/opt/kumomta/etc/tls/<domain>.crt/.key`, owned by kumod;
+  * switches the paths in the portal;
+  * adds a renewal hook so the copy stays fresh.
+* **Wide relay range:** a `relay_hosts` entry such as `x.x.x.0/24` shows a WARNING in Deploy and Config check. Every machine in that range could relay through the server, so use single IPs (/32).
+
 ## Public live log link
 
 **Live monitor → Public link** creates `https://<server>/kumoportal/live_logView?key=…`. This is a read-only page with no login, PowerMTA-style categories and masked recipients. Regenerate or disable it at any time.

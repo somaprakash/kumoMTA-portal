@@ -225,7 +225,7 @@ async function serverForm(existing) {
 
 // ------------------------------------------------------------ server pages
 const TABS = [
-  ['overview', 'Overview'], ['monitor', 'Monitor'], ['ips', 'IPs'], ['tunnel', 'IP tunnel'], ['pools', 'Pools'], ['smtpusers', 'SMTP Users'], ['dkim', 'Domains'],
+  ['overview', 'Overview'], ['monitor', 'Monitor'], ['ips', 'IPs'], ['tunnel', 'IP tunnel'], ['firewall', 'Firewall'], ['pools', 'Pools'], ['smtpusers', 'SMTP Users'], ['dkim', 'Domains'],
   ['domains', 'Bounce domains'], ['shaping', 'Traffic shaping'], ['settings', 'Listeners & settings'],
   ['deploy', 'Deploy'], ['console', 'Console'], ['jobs', 'Jobs'],
 ];
@@ -256,7 +256,7 @@ async function renderServer(id, tab) {
 function renderTab() {
   const el = document.getElementById('tab');
   if (!el) return;
-  const fn = { overview: tabOverview, monitor: tabMonitor, ips: tabIps, tunnel: tabTunnel, pools: tabPools, smtpusers: tabSmtpUsers, dkim: tabDkim, domains: tabDomains,
+  const fn = { overview: tabOverview, monitor: tabMonitor, ips: tabIps, tunnel: tabTunnel, firewall: tabFirewall, pools: tabPools, smtpusers: tabSmtpUsers, dkim: tabDkim, domains: tabDomains,
     shaping: tabShaping, settings: tabSettings, deploy: tabDeploy, console: tabConsole, jobs: tabJobs }[S.tab];
   el.replaceChildren(S.errors ? h('div', { class: 'errors' }, 'Config has problems:\n' + S.errors) : '', fn ? fn() : '');
 }
@@ -1973,4 +1973,46 @@ function tabTunnel() {
         : h('p', { class: 'muted' }, T.loading ? 'Loading…' : 'No data yet.'),
       net.kept.length ? h('p', { class: 'small muted', style: 'margin-top:8px' },
         `Kept after reboot (/etc/kumoportal/tunnel-ips.conf): ${net.kept.map((k) => k.dev + ' ' + k.cidr).join(', ')}`) : null));
+}
+
+// ------------------------------------------------------------------ Firewall: everything the server needs, in one click
+function tabFirewall() {
+  const sid = S.server.id;
+  const F = S.fw && S.fw.sid === sid ? S.fw : (S.fw = { sid, data: null, loading: false, err: '', off: {}, extra: '' });
+  const load = async () => {
+    F.loading = true; renderTab();
+    try { F.data = await api('GET', `/api/servers/${sid}/firewall`); F.err = ''; } catch (e) { F.err = e.message; }
+    F.loading = false; renderTab();
+  };
+  if (!F.data && !F.loading && !F.err) setTimeout(load, 0);
+  const d = F.data || { firewall: { name: '', active: false }, ssh_ports: '', rules: '', listening: [], needed: [] };
+  const apply = async () => {
+    const ports = d.needed.filter((p) => !F.off[p.port]).map((p) => p.port);
+    const extra = (document.getElementById('fw-extra') || {}).value || '';
+    if (!confirm(`Set up the firewall on ${S.server.name}?\n\nOpen: SSH (${d.ssh_ports || '22'}), ${[...ports, extra].filter(Boolean).join(', ')}\nEverything else coming in will be blocked.`)) return;
+    const r = await act(() => api('POST', `/api/servers/${sid}/firewall`, { ports, extra }));
+    if (r) openJob(r.job_id, () => load());
+  };
+  const fwBadge = !F.data ? '' : d.firewall.active ? h('span', { class: 'badge ok' }, `${d.firewall.name} active`)
+    : h('span', { class: 'badge warn' }, d.firewall.name === 'none' ? 'no firewall' : `${d.firewall.name} inactive`);
+  return h('div', {},
+    h('div', { class: 'card' },
+      h('div', { class: 'row', style: 'justify-content:space-between' }, h('h2', {}, 'Firewall setup ', fwBadge),
+        h('button', { onclick: load }, F.loading ? 'Loading…' : 'Refresh')),
+      h('p', { class: 'help' }, 'One click opens every port this server needs and blocks the rest coming in (ufw, or firewalld if it is already running). The SSH port is detected on the server and always opened first, so you cannot lock yourself out. KumoMTA API 8000 and TSA 8008 stay closed to the outside.'),
+      h('table', {},
+        h('thead', {}, h('tr', {}, h('th', {}, 'Open'), h('th', {}, 'Port'), h('th', {}, 'Why'))),
+        h('tbody', {},
+          h('tr', {}, h('td', {}, h('input', { type: 'checkbox', checked: true, disabled: true })), h('td', { class: 'mono' }, `${d.ssh_ports || '22'} /tcp`), h('td', {}, 'SSH (detected on the server - always open)')),
+          d.needed.map((p) => h('tr', {},
+            h('td', {}, h('input', { type: 'checkbox', checked: !F.off[p.port], onchange: (e) => { F.off[p.port] = !e.target.checked; } })),
+            h('td', { class: 'mono' }, p.port), h('td', {}, p.why))))),
+      isAdmin() ? h('div', { class: 'row', style: 'gap:8px;margin-top:12px;align-items:flex-end' },
+        field('Extra ports (optional: 2525, 53/udp …)', h('input', { id: 'fw-extra', value: F.extra, placeholder: 'e.g. 2525', oninput: (e) => { F.extra = e.target.value; } })),
+        h('button', { class: 'primary', onclick: apply, disabled: !F.data }, 'Set up firewall'))
+        : h('p', { class: 'muted' }, 'Admins only.'),
+      F.err ? h('div', { class: 'errors', style: 'margin-top:10px' }, F.err) : null),
+    h('div', { class: 'card' }, h('h2', {}, 'Current rules'),
+      h('pre', { class: 'mono small', style: 'white-space:pre-wrap' }, F.loading ? 'Loading…' : (d.rules || '—')),
+      d.listening.length ? h('p', { class: 'small muted' }, 'Listening on this server: ' + d.listening.join('  ')) : null));
 }

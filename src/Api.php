@@ -302,9 +302,13 @@ final class Api
         });
         $this->r('POST', "$S/deploy", 'admin', function ($user, $sid) {
             $s = $this->server($sid);
-            try { $cfg = Generator::normalize($s['config']); } catch (ConfigError $e) { throw new HttpError(400, "Saved config is invalid:\n" . $e->getMessage()); }
+            $raw = $s['config'];
+            $tls = self::fixTls($raw);
+            if ($tls !== '') $this->store->saveConfig($s['id'], $raw);   // paths now point at the copy kumod can read
+            try { $cfg = Generator::normalize($raw); } catch (ConfigError $e) { throw new HttpError(400, "Saved config is invalid:\n" . $e->getMessage()); }
             [$listens, $ips] = self::listens($cfg);
-            return $this->deployFiles($s, Generator::renderAll($cfg), $this->body, $user, (string)$this->b('note', ''), $listens, $ips);
+            $pre = Scripts::notes(self::relayNotes($cfg)) . "\n" . $tls;
+            return $this->deployFiles($s, Generator::renderAll($cfg), $this->body, $user, (string)$this->b('note', ''), $listens, $ips, $pre);
         });
         $this->r('GET', "$S/versions", 'viewer', fn($u, $sid) => $this->store->q('SELECT id, note, status, job_id, created, created_by FROM versions WHERE server_id=? ORDER BY id DESC LIMIT 50', [(int)$sid]));
         $this->r('GET', "$S/versions/(\d+)", 'viewer', function ($u, $sid, $vid) {
@@ -444,7 +448,9 @@ final class Api
                 $extra[] = ['TLS key', $cfg['smtp_auth']['tls_private_key']];
             }
             [$listens, $ips] = self::listens($cfg);
-            return ['job_id' => $this->jobs->submit($s, 'config-check', 'Config check', Scripts::configCheck($expected, $listens, $ips, $extra), $user['username'], 120)];
+            $notes = self::relayNotes($cfg);
+            if (str_starts_with($cfg['smtp_auth']['tls_certificate'], '/etc/letsencrypt/')) $notes[] = 'WARNING: the TLS certificate is read from /etc/letsencrypt, which kumod cannot read. Click Deploy - the portal copies it to /opt/kumomta/etc/tls and switches the paths automatically.';
+            return ['job_id' => $this->jobs->submit($s, 'config-check', 'Config check', Scripts::configCheck($expected, $listens, $ips, $extra, $notes), $user['username'], 120)];
         });
 
         // IP tunnel / detunnel ---------------------------------------------------------
@@ -460,6 +466,33 @@ final class Api
                 Scripts::tunnel($action, $dev, $cidrs), $user['username'], 120);
             $this->store->audit($user['username'], "ip.$action", ['server' => $s['name'], 'dev' => $dev, 'ips' => $cidrs]);
             return ['job_id' => $jid, 'ips' => $cidrs];
+        });
+
+        // firewall: open what the server needs, all at once -------------------------------
+        $this->r('GET', "$S/firewall", 'viewer', function ($u, $sid) {
+            $s = $this->server($sid);
+            [$code, $out] = $this->jobs->run($s, Scripts::firewallStatus(), 30);
+            if ($code !== 0) throw new HttpError(502, "Could not read the firewall:\n" . substr($out, -1500));
+            $fw = ['name' => 'none', 'active' => false]; $ssh = '22';
+            if (preg_match('/^FW (\S+) (\S+)$/m', $out, $m)) $fw = ['name' => $m[1], 'active' => $m[2] === 'active'];
+            if (preg_match('/^SSHPORT (.+)$/m', $out, $m)) $ssh = trim($m[1]);
+            $rules = preg_match('/=====RULES\n(.*?)\n=====LISTEN/s', $out, $m) ? $m[1] : '';
+            $listen = preg_match('/=====LISTEN\n(.*)$/s', $out, $m) ? array_values(array_filter(explode("\n", trim($m[1])))) : [];
+            return ['firewall' => $fw, 'ssh_ports' => $ssh, 'rules' => $rules, 'listening' => $listen, 'needed' => $this->neededPorts($s)];
+        });
+        $this->r('POST', "$S/firewall", 'admin', function ($user, $sid) {
+            $s = $this->server($sid);
+            $ports = [];
+            foreach (array_merge((array)$this->b('ports', []), preg_split('/[\s,;]+/', trim((string)$this->b('extra', '')))) as $p) {
+                $p = strtolower(trim((string)$p));
+                if ($p === '') continue;
+                if (!preg_match('#^(\d{1,5})(?:/(tcp|udp))?$#', $p, $m) || (int)$m[1] < 1 || (int)$m[1] > 65535) throw new HttpError(400, "'$p' is not a port (examples: 25, 587/tcp, 53/udp)");
+                $ports[$m[1] . '/' . ($m[2] ?? 'tcp')] = true;
+            }
+            $ports = array_keys($ports);
+            $jid = $this->jobs->submit($s, 'firewall', 'Set up firewall (' . (implode(', ', $ports) ?: 'SSH only') . ')', Scripts::firewallSetup($ports), $user['username'], 300);
+            $this->store->audit($user['username'], 'firewall.setup', ['server' => $s['name'], 'ports' => $ports]);
+            return ['job_id' => $jid];
         });
 
         // ESP-style credentials --------------------------------------------------------
@@ -551,6 +584,51 @@ final class Api
         return [$l, array_values(array_map(fn($x) => $x['source_address'], array_filter($cfg['sources'], fn($x) => !empty($x['enabled']))))];
     }
 
+    /** Ports this server needs open (SSH is always added by the script itself). */
+    private function neededPorts(array $s): array
+    {
+        $out = [];
+        try {
+            $cfg = Generator::normalize($s['config']);
+            [$listens] = self::listens($cfg);
+            foreach ($listens as $a) {
+                $port = (int)substr($a, strrpos($a, ':') + 1);
+                $out["$port/tcp"] ??= ['port' => "$port/tcp", 'why' => $port === 25 ? 'SMTP - mail in / relay (KumoMTA)' : ($port === 587 ? 'SMTP submission - logins (KumoMTA)' : 'SMTP listener (KumoMTA)')];
+            }
+        } catch (ConfigError $e) {
+            $out['25/tcp'] = ['port' => '25/tcp', 'why' => 'SMTP (KumoMTA)'];
+        }
+        $out['80/tcp'] = ['port' => '80/tcp', 'why' => "HTTP - this portal and Let's Encrypt checks"];
+        $out['443/tcp'] = ['port' => '443/tcp', 'why' => 'HTTPS - this portal'];
+        return array_values($out);
+    }
+
+    /** /etc/letsencrypt/live/<dom>/... -> /opt/kumomta/etc/tls/<dom>.crt/.key. Returns the copy script, or '' if nothing to fix. */
+    public static function fixTls(array &$cfg): string
+    {
+        $sa = $cfg['smtp_auth'] ?? [];
+        $c = (string)($sa['tls_certificate'] ?? ''); $k = (string)($sa['tls_private_key'] ?? '');
+        if (!preg_match('#^/etc/letsencrypt/(?:live|archive)/([^/]+)/#', $c, $m) || !str_starts_with($k, '/etc/letsencrypt/')) return '';
+        $dom = $m[1];
+        if (!preg_match(Generator::DOMAIN_RE, $dom)) return '';
+        $cfg['smtp_auth']['tls_certificate'] = "/opt/kumomta/etc/tls/$dom.crt";
+        $cfg['smtp_auth']['tls_private_key'] = "/opt/kumomta/etc/tls/$dom.key";
+        return Scripts::tlsCopy($dom);
+    }
+
+    /** relay_hosts wider than one address lets every machine in that range send through this server. */
+    public static function relayNotes(array $cfg): array
+    {
+        $n = [];
+        foreach ($cfg['relay_hosts'] ?? [] as $r) {
+            if (!preg_match('#^(.+)/(\d+)$#', (string)$r, $m)) continue;
+            $v6 = str_contains($m[1], ':'); $len = (int)$m[2];
+            if ($len >= ($v6 ? 128 : 32) || str_starts_with($m[1], '127.') || $m[1] === '::1') continue;
+            $n[] = "WARNING: relay_hosts has $r - every machine in that range can relay mail through this server (open-relay risk). Use single IPs (/32) in Listeners & settings.";
+        }
+        return $n;
+    }
+
     private function serverFields(array $b): array
     {
         $o = ['name' => trim((string)($b['name'] ?? '')), 'mode' => $b['mode'] ?? 'ssh', 'host' => trim((string)($b['host'] ?? '')),
@@ -584,14 +662,14 @@ final class Api
         return $pw;
     }
 
-    private function deployFiles(array $s, array $files, array $opts, array $user, string $note, array $listens, array $ips): array
+    private function deployFiles(array $s, array $files, array $opts, array $user, string $note, array $listens, array $ips, string $extraPre = ''): array
     {
         $vid = $this->store->x('INSERT INTO versions(server_id,files,note,status,created,created_by) VALUES(?,?,?,?,?,?)',
             [$s['id'], json_encode($files, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE), mb_substr($note, 0, 200), 'pending', microtime(true), $user['username']]);
         $rs = $opts['restart'] ?? 'auto';
         $restart = in_array($rs, ['auto', 'always', 'never'], true) ? $rs : ($rs ? 'auto' : 'never');
         $init = $files[Generator::POLICY_DIR . '/init.lua'] ?? '';
-        $script = Scripts::deploy($files, (bool)($opts['validate'] ?? true), $restart, $listens, $ips, str_replace(Generator::POLICY_DIR . '/', '__KP_STAGE__/', $init));
+        $script = Scripts::deploy($files, (bool)($opts['validate'] ?? true), $restart, $listens, $ips, str_replace(Generator::POLICY_DIR . '/', '__KP_STAGE__/', $init), $extraPre);
         $jid = $this->jobs->submit($s, 'deploy', "Deploy config v$vid" . ($note ? " ($note)" : ''), $script, $user['username'], 600, ['type' => 'deploy', 'vid' => $vid]);
         $this->store->x('UPDATE versions SET job_id=? WHERE id=?', [$jid, $vid]);
         $this->store->audit($user['username'], 'deploy', ['server' => $s['name'], 'version' => $vid, 'job' => $jid]);

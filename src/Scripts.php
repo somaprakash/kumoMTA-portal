@@ -143,7 +143,7 @@ SH;
     }
 
     /** Safe deploy: lock, pre-flight, validate in staging, restart only if needed, wait until listening, auto-rollback. */
-    public static function deploy(array $files, bool $validate, string $restart, array $listens, array $sourceIps, string $validateInit): string
+    public static function deploy(array $files, bool $validate, string $restart, array $listens, array $sourceIps, string $validateInit, string $extraPre = ''): string
     {
         $P = Generator::POLICY_DIR;
         $K = self::KUMOD;
@@ -169,6 +169,7 @@ if [ ! -x $K ]; then echo "ERROR: KumoMTA is not installed on this host. Run Ins
 exec 9>/run/kumoportal-deploy.lock
 if ! flock -n 9; then echo "ERROR: another deploy is running on this server - wait for it to finish."; exit 8; fi
 $pre
+$extraPre
 STAMP=\$(date +%Y%m%d-%H%M%S)
 OWN=""; id kumod >/dev/null 2>&1 && OWN="-o kumod -g kumod"
 STAGE=/opt/kumomta/etc/policy-staging/\$STAMP
@@ -581,7 +582,7 @@ fi
 SH;
     }
 
-    public static function configCheck(array $expected, array $listens, array $sourceIps, array $extra): string
+    public static function configCheck(array $expected, array $listens, array $sourceIps, array $extra, array $notes = []): string
     {
         $clean = fn($v) => str_replace(["\n", '|'], ' ', (string)$v);
         $ex = implode("\n", array_map(fn($x) => $clean($x[0]) . '|' . $clean($x[1]), $extra));
@@ -589,9 +590,11 @@ SH;
         $ipc = implode("\n", array_map(fn($ip) => "ip -o addr show | awk '{print \$4}' | cut -d/ -f1 | grep -qxF " . q($ip) . " && echo \"    OK       $ip\" || { echo \"    MISSING  $ip is not on any interface\"; BAD=\$((BAD+1)); }", $sourceIps)) ?: 'echo "    (no enabled IPs)"';
         $pc = implode("\n", array_map(fn($a) => 'ss -ltnpH "( sport = :' . self::hostPort($a)[1] . " )\" 2>/dev/null | grep -q kumod && echo \"    OK       $a\" || { echo \"    DOWN     $a - kumod is not listening\"; BAD=\$((BAD+1)); }", $listens)) ?: 'echo "    (none)"';
         $P = Generator::POLICY_DIR; $K = self::KUMOD; $qex = q($ex);
+        $nt = self::notes($notes);
         return self::PREAMBLE . <<<SH
 POLICY=$P
 BAD=0; DIFF=0
+$nt
 echo "==> KumoMTA"
 [ -x $K ] && echo "    installed: \$($K --version 2>/dev/null | head -1)" || { echo "    NOT INSTALLED"; exit 3; }
 echo "    service:   \$(systemctl is-active kumomta 2>/dev/null)  (enabled: \$(systemctl is-enabled kumomta 2>/dev/null))"
@@ -734,6 +737,91 @@ echo "RESULT: \$ADDED changed, \$FAILED failed"
 if [ "\$FAILED" -eq 0 ]; then echo "TUNNEL_OK"; exit 0; fi
 exit 1
 
+SH;
+    }
+
+    /** Lines printed at the top of a job (warnings found in the portal config). */
+    public static function notes(array $notes): string
+    {
+        return implode("\n", array_map(fn($n) => 'echo ' . q($n), $notes));
+    }
+
+    /**
+     * kumod cannot read /etc/letsencrypt/live/... (root only). Copy the certificate to
+     * /opt/kumomta/etc/tls/<domain>.crt/.key owned by kumod, and keep the copy fresh on renewal.
+     */
+    public static function tlsCopy(string $dom): string
+    {
+        $src = "/etc/letsencrypt/live/$dom"; $crt = "/opt/kumomta/etc/tls/$dom.crt"; $key = "/opt/kumomta/etc/tls/$dom.key";
+        $hook = "/etc/letsencrypt/renewal-hooks/deploy/kumomta-$dom.sh";
+        return <<<SH
+echo "==> TLS: copying the Let's Encrypt certificate for $dom to /opt/kumomta/etc/tls (kumod cannot read /etc/letsencrypt)"
+if [ ! -s $src/fullchain.pem ] || [ ! -s $src/privkey.pem ]; then echo "ERROR: $src/fullchain.pem or privkey.pem not found - request the certificate first (SMTP Users -> Let's Encrypt)"; exit 9; fi
+mkdir -p /opt/kumomta/etc/tls
+cp -L $src/fullchain.pem $crt && cp -L $src/privkey.pem $key
+chown kumod:kumod $crt $key 2>/dev/null; chmod 644 $crt; chmod 600 $key
+mkdir -p /etc/letsencrypt/renewal-hooks/deploy
+cat > $hook <<'HOOKEOF'
+#!/bin/bash
+# KumoPortal: refresh the copy KumoMTA reads after every renewal
+cp -L $src/fullchain.pem $crt && cp -L $src/privkey.pem $key
+chown kumod:kumod $crt $key; chmod 600 $key
+systemctl restart kumomta
+HOOKEOF
+chmod +x $hook
+echo "    OK  $crt  $key  (auto-refreshed on renewal)"
+SH;
+    }
+
+    /** Firewall: what is active, which ports are open, which port SSH uses. */
+    public static function firewallStatus(): string
+    {
+        return self::PREAMBLE . <<<'SH'
+SSHP=$( (sshd -T 2>/dev/null | awk '/^port /{print $2}'; echo "${SSH_CONNECTION:-}" | awk '{print $4}') | grep -E '^[0-9]+$' | sort -un | tr '\n' ' ')
+echo "SSHPORT ${SSHP:-22}"
+if systemctl is-active --quiet firewalld 2>/dev/null; then
+  echo "FW firewalld active"; echo "=====RULES"; firewall-cmd --list-all 2>&1
+elif command -v ufw >/dev/null; then
+  if ufw status | grep -q "Status: active"; then echo "FW ufw active"; else echo "FW ufw inactive"; fi
+  echo "=====RULES"; ufw status verbose 2>&1
+else
+  echo "FW none inactive"; echo "=====RULES"; echo "No firewall installed (ufw will be installed by Set up firewall)."
+fi
+echo "=====LISTEN"
+ss -Hltn 2>/dev/null | awk '{print $4}' | sort -u
+exit 0
+SH;
+    }
+
+    /** Open the given ports (+ the SSH port, always first), block everything else incoming, enable the firewall. */
+    public static function firewallSetup(array $ports): string
+    {
+        $list = implode(' ', array_map(fn($p) => q($p), $ports));
+        return self::PREAMBLE . <<<SH
+SSHP=\$( (sshd -T 2>/dev/null | awk '/^port /{print \$2}'; echo "\${SSH_CONNECTION:-}" | awk '{print \$4}') | grep -E '^[0-9]+\$' | sort -un)
+[ -z "\$SSHP" ] && SSHP=22
+echo "==> SSH port(s) kept open first: \$(echo \$SSHP)"
+if systemctl is-active --quiet firewalld 2>/dev/null; then
+  echo "==> firewalld is active - adding the rules there"
+  for p in \$SSHP; do firewall-cmd --permanent --add-port=\$p/tcp >/dev/null && echo "    + \$p/tcp (SSH)"; done
+  for p in $list; do case "\$p" in */*) P="\$p";; *) P="\$p/tcp";; esac; firewall-cmd --permanent --add-port="\$P" >/dev/null && echo "    + \$P"; done
+  firewall-cmd --reload >/dev/null
+  echo "==> Firewall now:"; firewall-cmd --list-all
+else
+  if ! command -v ufw >/dev/null; then
+    echo "==> Installing ufw"
+    if command -v apt-get >/dev/null; then apt-get install -y -qq ufw >/dev/null; else dnf install -y -q ufw >/dev/null; fi
+  fi
+  command -v ufw >/dev/null || { echo "ERROR: could not install ufw"; exit 2; }
+  for p in \$SSHP; do ufw allow "\$p/tcp" >/dev/null && echo "    + \$p/tcp (SSH)"; done
+  for p in $list; do ufw allow "\$p" >/dev/null && echo "    + \$p"; done
+  ufw default deny incoming >/dev/null
+  ufw default allow outgoing >/dev/null
+  ufw --force enable >/dev/null
+  echo "==> Firewall now (everything else incoming is blocked, e.g. KumoMTA API 8000 / TSA 8008 from outside):"
+  ufw status verbose
+fi
+echo "FIREWALL_OK"
 SH;
     }
 }

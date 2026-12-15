@@ -1,0 +1,11 @@
+{
+ "ok": true,
+ "files": {
+  "/opt/kumomta/etc/policy/init.lua": "-- mine\nprint('x')\n",
+  "/opt/kumomta/etc/policy/sources.toml": "# Managed by KumoPortal - manual edits will be overwritten on next deploy.\n\n[source.\"a\"]\nsource_address = \"203.0.113.10\"\n\n[pool.\"p\"]\n[pool.\"p\".\"a\"]\n",
+  "/opt/kumomta/etc/policy/queues.toml": "# Managed by KumoPortal - manual edits will be overwritten on next deploy.\n\ntenant_header = \"X-Tenant\"\nremove_tenant_header = true\ncampaign_header = \"X-Campaign\"\nremove_campaign_header = true\n\n[queue.default]\nmax_age = \"3 days\"\nretry_interval = \"20 minutes\"\nmax_retry_interval = \"8 hours\"\n\n# One internal tenant per pool (routes SMTP users, the pool header and per-IP tests)\n[tenant.\"__pool__p\"]\negress_pool = \"p\"\n",
+  "/opt/kumomta/etc/policy/dkim_data.toml": "# Managed by KumoPortal - manual edits will be overwritten on next deploy.\n\n[base]\nheaders = [\"From\", \"To\", \"Subject\", \"Date\", \"MIME-Version\", \"Content-Type\", \"Sender\"]\n",
+  "/opt/kumomta/etc/policy/listener_domains.toml": "# Managed by KumoPortal - manual edits will be overwritten on next deploy.\n",
+  "/opt/kumomta/etc/policy/shaping.toml": "# Managed by KumoPortal - manual edits will be overwritten on next deploy.\n\n[\"default\"]\nconnection_limit = 10\nmax_deliveries_per_connection = 100\nmax_message_rate = \"100/s\"\nidle_timeout = \"60s\"\nenable_tls = \"Opportunistic\"\n"
+ }
+}

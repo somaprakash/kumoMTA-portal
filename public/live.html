@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<meta name="referrer" content="no-referrer">
+<title>Live delivery log</title>
+<link rel="stylesheet" href="style.css">
+<style>
+  body { background: #f3f4f6; }
+  .lv-top { background: linear-gradient(to bottom, #2b2b2b, #1b1b1b); color: #fff; padding: 10px 18px; display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+  .lv-top h1 { font-size: 16px; margin: 0 12px 0 0; }
+  .lv-top .muted { color: #bbb; }
+  .lv-top select, .lv-top input { padding: 3px 6px; }
+  .lv-main { max-width: 1280px; margin: 16px auto; padding: 0 14px; }
+  .lv-err { background: #fde8e8; color: #9b1c1c; border-radius: 6px; padding: 14px; }
+</style>
+</head>
+<body>
+<div class="lv-top">
+  <h1>Live delivery log <span id="srv" class="muted"></span></h1>
+  <label>Date <input id="date" type="date"></label>
+  <label>Auto refresh
+    <select id="every"><option value="0">off</option><option value="15">15 s</option><option value="30" selected>30 s</option><option value="60">60 s</option></select>
+  </label>
+  <label>Provider
+    <select id="prov"><option value="">All</option><option value="gmail">Gmail</option><option value="yahoo">Yahoo</option><option value="outlook">Outlook</option><option value="aol">Aol</option><option value="comcast">Comcast</option></select>
+  </label>
+  <button id="refresh" class="prov">Refresh</button>
+  <span id="status" class="muted small"></span>
+  <span class="badge">recipients masked</span>
+</div>
+<div class="lv-main" id="app"><div class="ppanel"><div class="pb muted">Loading…</div></div></div>
+<script src="live.js"></script>
+</body>
+</html>

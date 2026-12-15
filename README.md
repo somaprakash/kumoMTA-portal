@@ -1,80 +1,90 @@
-# KumoPortal: a PowerMTA-style control panel for KumoMTA
+# KumoPortal — PHP version (2.0.0)
 
-KumoPortal is a self-hosted web panel for [KumoMTA](https://docs.kumomta.com/). From the browser you can:
+A PowerMTA-style web control panel for [KumoMTA](https://kumomta.com), rebuilt with **PHP, HTML, CSS and JavaScript only** (no Python, no Rust, no separate port).
 
-* manage sending IPs, IP pools and one SMTP login per IP;
-* add sending domains with DKIM keys;
-* set traffic shaping and IP warm-up limits;
-* watch deliveries per IP and per domain, and run queue actions the PowerMTA way;
-* deploy every change safely, with validation and automatic rollback.
+* Opens at **`http(s)://<your-server>/kumoportal/`**. Apache serves it on 80/443, so no `:8090` is needed.
+* Every screen from the 1.4.x portal is here: servers, IPs, pools, SMTP users, domains / DKIM, bounce domains, traffic shaping, listeners and settings, deploy with diff and rollback, console, jobs, live monitor, the PMTA-style live delivery log with a public link, KUMO force restart, config check, port check, Let's Encrypt, and log retention.
+* **New in 2.0: the IP tunnel tab.** Put IPs in the box, choose the network device (e.g. `ens3`), then click **Tunnel** (add) or **Detunnel** (remove).
 
-The portal writes KumoMTA's policy files for you and runs the commands on the server, either on the same machine or over SSH.
+> All IPs and domains in this repository are documentation examples (`203.0.113.x`, `198.51.100.x`, `example.com`).
 
-![Overview](docs/screenshots/04-overview.png)
+## Install (Ubuntu 22.04 / 24.04, Debian 12)
 
-> All screenshots in this repository use demo data: the documentation IP range `203.0.113.0/24` and `example.com`. No real server, IP or customer data is included.
+```bash
+git clone -b php-ported-version https://github.com/somaprakash/kumoMTA-portal.git
+cd kumoMTA-portal
+sudo bash install.sh
+```
 
-## Documentation
+The installer does the following:
 
-| Document | For whom | What is inside |
-|---|---|---|
-| [docs/USER-GUIDE.md](docs/USER-GUIDE.md) | Admins / operators | Install, every screen explained step by step, with screenshots |
-| [docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md) | Everyone | The journey of one email, routing, DNS (SPF/DKIM/DMARC), where things are stored |
-| [docs/WARMUP.md](docs/WARMUP.md) | Admins | How to warm up new IPs with the portal, with a 30-day schedule |
-| [docs/SERVER-REQUIREMENTS.md](docs/SERVER-REQUIREMENTS.md) | Admins | CPU / RAM / disk sizes, OS, network, and every known limitation |
-| [docs/SECURITY.md](docs/SECURITY.md) | Admins | OpenSSH CVEs, SSH hardening, firewall, portal safety, security check |
-| [docs/SERVER-FILES-AND-CRON.md](docs/SERVER-FILES-AND-CRON.md) | Admins | Every cron job, service, file and folder the portal creates on the server |
-| [docs/DEVELOPER-GUIDE.md](docs/DEVELOPER-GUIDE.md) | Developers | Architecture, code map, how to add a feature, tests, Git workflow and releases |
-| [CONTRIBUTING.md](CONTRIBUTING.md) | Developers | Short rules for branches, commits, pull requests and versions |
-| [live_logView/README.md](live_logView/README.md) | Admins | Stand-alone PHP + Tailwind live delivery log (`/live_logView/mainIp=…`) with PowerMTA error categories, no login |
-| [CREDITS.md](CREDITS.md) | Everyone | Projects and ideas this portal builds on |
-| [docs/KumoPortal-Guide.pdf](docs/KumoPortal-Guide.pdf) | Everyone | All of the above as one PDF |
-| [docs/VERSION-HISTORY.md](docs/VERSION-HISTORY.md) | Everyone | Every version explained: problem, change, how to use (Git tags `v1.1.0` … `v1.4.4`) |
-| [CHANGELOG.md](CHANGELOG.md) | Everyone | Short technical list of changes |
+1. Installs `apache2`, `php`, `php-sqlite3`, `php-cli`, `zstd`, `openssh-client` and `openssl`.
+2. Copies the app to `/opt/kumoportal`. Only `/opt/kumoportal/public` is reachable from the web.
+3. Uses the data folder `/var/lib/kumoportal`, owned by `www-data`. This is the **same database the 1.x Python portal used**, so your servers, users, SMTP passwords and versions carry over. The old `kumoportal` Python service is stopped and disabled.
+4. Starts `kumoportal-worker.service`. This is a small PHP program running as root that executes the portal's jobs (deploy, restarts, IP tunnel, and so on).
+5. Enables the Apache config `/etc/apache2/conf-available/kumoportal.conf` (`Alias /kumoportal`).
 
-## Features (v1.4.5)
+It prints the first admin password and the portal's SSH public key at the end.
 
-| Area | What you get |
+* Forgot the admin password? Run `sudo bash install.sh --reset-admin-password`.
+* Upgrade: `git pull && sudo bash install.sh`.
+
+## How it works
+
+```
+browser ──HTTPS──> Apache + PHP (www-data)  /opt/kumoportal/public/index.php
+                     │  SQLite  /var/lib/kumoportal/portal.db
+                     │  writes job scripts to /var/lib/kumoportal/agent/queue/<id>.sh
+                     ▼
+               kumoportal-worker (root, PHP CLI)  runs the job, streams output to agent/out/<id>.log
+                     │
+                     ├─ local server: runs the commands here
+                     └─ remote server: ssh root@server (key /var/lib/kumoportal/ssh/id_ed25519)
+```
+
+* The worker only accepts job files owned by the web user, and job ids must be numbers.
+* PHP never runs as root inside Apache.
+* System commands (`systemctl`, `ip`, `openssl`, `certbot`, `kumod`) are still run as shell commands. The portal generates those small scripts. They are shown in each job.
+* Helpers that run on the KumoMTA server (log reader, SMTP tests, suspension resume) are PHP files. The install step on a server adds `php-cli` and `zstd`.
+
+| Path | What |
 |---|---|
-| IPs | Discover the IPs on the server, Auto or Manual EHLO, rDNS/FCrDNS check, **Assign unique hostnames** (`mta1`, `mta2`…) |
-| Pools | Weighted IP pools and a default pool. Mail picks its pool from the SMTP user, then the `X-Tenant: <pool>` header, then the default pool |
-| SMTP users | **One user per IP** wizard. Passwords are stored encrypted, so you can view, copy, test and reset them. Credentials export as CSV, MySQL or PHPMailer |
-| Ports & IPs | Shows which port accepts what (25 / 587 / 2525…), the TLS certificate and the firewall state. **Test all ports** logs in as every user on every port |
-| Domains | Domains you have added and the mail sent from each, DKIM key generation or **import of an existing private key**, SPF/DKIM/DMARC check, and a warning for domains sending without DKIM |
-| Monitor | PMTA-style accounting log with recipients masked, queue tables (D/T/C/Q explained), pause / resume / delete / restart, and stats per IP and per domain |
-| Live monitor | Per-IP relayed / delayed / failed counts with auto refresh, plus a **public read-only link** (`/live_logView?key=…`) that needs no login |
-| Safety | Staged validation, restart only when needed, auto rollback, deploy lock, **KUMO Force restart**, **Config check** |
-| Housekeeping | Nightly log cleanup cron (default: keep 3 days), Let's Encrypt certificate with auto-renew, **Security check** (OpenSSH CVEs, firewall, open relay) |
+| `public/` | the web root: `index.php` (API + routing), `index.html`, `app.js`, `style.css`, `live.html`, `live.js` |
+| `src/` | `Api.php` routes, `Generator.php` KumoMTA policy files, `Scripts.php` server scripts, `Jobs.php`, `Store.php` (SQLite), `SecretBox.php`, `Net.php` (DNS), `Diff.php` |
+| `remote/` | PHP helpers shipped to the KumoMTA server inside jobs |
+| `worker/` | the root worker and its systemd unit |
+| `bin/kumoportal.php` | `init`, `reset-admin <password>` |
+| `tests/run.php` | self-test: `php tests/run.php` |
+| `live_logView/` | the separate no-login log viewer (`/live_logView/mainIp=IP1,IP2`) |
 
-## Quick install (on the KumoMTA server)
+## IP tunnel / detunnel
 
-```bash
-git clone https://github.com/<owner>/kumoMTA-portal.git kumoportal
-cd kumoportal && sudo LOCAL_SUDO=1 ./deploy/install.sh
-# open https://<server-ip>:8090  -  first login: admin / password printed by the installer
-```
+Go to **Server → IP tunnel**.
 
-Update to the latest version:
+* **IPs box:** one per line, or separated by commas or spaces.
+  * Ranges such as `203.0.113.10-20` work.
+  * `/prefix` is optional. The default is `/32` (IPv4) or `/128` (IPv6).
+  * Up to 256 IPs at a time.
+* **Network device:** the list comes from the server (`ip link`). The device that holds the main IP is selected first.
+* **Tunnel:** runs `ip addr add <ip> dev <device>` for each IP. IPs that are already present are skipped.
+* **Detunnel:** runs `ip addr del` for each IP.
+  * The server's **main IP and the SSH IP are always refused**, so you cannot cut yourself off.
+  * You get a warning if an IP is still a KumoMTA sending IP. Untick it in the IPs tab and Deploy.
+* **After a reboot:** tunnelled IPs are written to `/etc/kumoportal/tunnel-ips.conf` (`<device> <ip>/<prefix>` per line). The `kumoportal-ips.service` boot service puts them back before KumoMTA starts. Netplan is never edited.
+* The device table shows each IP with tags: `main`, `ssh`, `sending`, `kept`. Click an IP to put it in the box.
 
-```bash
-cd kumoportal && git pull && sudo LOCAL_SUDO=1 ./deploy/install.sh   # then Ctrl+Shift+R in the browser
-```
+Your hosting provider must route the IPs to the server. Then use **IPs → Discover IPs**, tick them, and **Deploy**.
 
-Requirements: Python 3.8+ (standard library only, no pip), `openssl`, `ssh`. To manage KumoMTA on the same machine, install with `LOCAL_SUDO=1`.
+## Public live log link
 
-## PowerMTA → KumoMTA mapping
+**Live monitor → Public link** creates `https://<server>/kumoportal/live_logView?key=…`. This is a read-only page with no login, PowerMTA-style categories and masked recipients. Regenerate or disable it at any time.
 
-| PowerMTA | KumoPortal | Generated file |
-|---|---|---|
-| `<virtual-mta>` + `smtp-source-host` | **IPs** tab | `sources.toml` |
-| `<virtual-mta-pool>` | **Pools** tab | `sources.toml`, `queues.toml` |
-| `x-virtual-mta` header | `X-Tenant: <pool name>` header | `init.lua` |
-| `<smtp-user>` | **SMTP Users** tab | `init.lua` (hashed) |
-| `<domain>` rate / connection limits | **Traffic shaping** tab | `shaping.toml` |
-| `<domain-key>` | **Domains** tab | `dkim_data.toml` + key files |
-| `<smtp-listener>`, relay rules | **Listeners & settings** | `init.lua`, `listener_domains.toml` |
-| `pmta show topq`, `pmta show status` | **Monitor → Monitoring** | n/a |
+## Notes
 
-## License
+* **HTTPS for the portal:** install a certificate for Apache, e.g. `certbot --apache -d portal.example.com`.
+* **Let's Encrypt for SMTP (button in SMTP Users):** briefly stops Apache while certbot runs in standalone mode, then starts it again. Certificates are copied to `/opt/kumomta/etc/tls/` so `kumod` can read them.
+* **Requirements:** PHP ≥ 8.1 with `pdo_sqlite`, `openssl`, `mbstring`.
 
-See [LICENSE](LICENSE). KumoMTA is a separate project by its own authors. PowerMTA is a trademark of its owner. The names are used here only to describe compatibility (see [CREDITS.md](CREDITS.md)).
+## Credits
+
+See [CREDITS.md](CREDITS.md). Warm-up guide: [docs/WARMUP.md](docs/WARMUP.md).

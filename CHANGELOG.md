@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.0.0 (PHP version, branch `php-ported-version`) — 2026-12-15
+
+- The whole portal rebuilt in **PHP + HTML + CSS + JavaScript**: no Python service, no Rust agent, no separate port. Apache serves it at `/kumoportal/` on 80/443.
+- Same database and data folder as 1.x (`/var/lib/kumoportal`): servers, users, SMTP passwords, versions and the public link keep working. Generated KumoMTA files are byte-for-byte the same as 1.4.5 (`php tests/run.php`).
+- Root jobs run by `kumoportal-worker` (PHP CLI). Server-side helpers (log reader, SMTP / port tests, suspension resume) are PHP.
+- **New: IP tunnel tab.** Tunnel (add) or detunnel (remove) IPs on a chosen network device. Kept after reboot by `kumoportal-ips.service`, main / SSH IP protected.
+- Config check also tells you when `kumod` cannot read the TLS key/certificate. Let's Encrypt stops/starts Apache around certbot and copies the certificate to `/opt/kumomta/etc/tls/`.
+
+
 ## live_logView 1.0 — 2026-12-15
 
 - New stand-alone **PHP + HTML + Tailwind + JS** live delivery log in `live_logView/`: `/live_logView/` (all IPs) or `/live_logView/mainIp=IP1,IP2,...` (any number of IPs), no login, optional access key.

@@ -30,30 +30,29 @@ This guide explains every screen of KumoPortal, in the order you normally use th
 
 ## 1. Install the portal
 
-Run these on the server where KumoMTA runs (Ubuntu 20/22/24, Rocky/RHEL/Alma 8–9 or Amazon Linux):
+Run these on the server where KumoMTA runs (Ubuntu 22.04 / 24.04 or Debian 12):
 
 ```bash
-git clone https://github.com/<owner>/kumoMTA-portal.git kumoportal
+git clone -b php-ported-version https://github.com/<owner>/kumoMTA-portal.git kumoportal
 cd kumoportal
-sudo LOCAL_SUDO=1 ./deploy/install.sh
-sudo ufw allow 8090/tcp          # portal
+sudo bash install.sh
+sudo ufw allow 80,443/tcp        # portal (Apache)
 sudo ufw allow 25/tcp            # SMTP
 sudo ufw allow 587/tcp           # SMTP submission (logins)
 ```
 
 The installer does the following:
 
-* creates the system user `kumoportal`;
-* copies the code to `/opt/kumoportal` and keeps data in `/var/lib/kumoportal`;
-* installs and starts the `kumoportal` systemd service on port **8090** (HTTPS, self-signed certificate);
-* with `LOCAL_SUDO=1`, lets the portal run commands on this machine as root, so it can manage KumoMTA locally;
-* prints the running version and the first admin password.
+* copies the code to `/opt/kumoportal` and keeps data in `/var/lib/kumoportal` (owned by `www-data`);
+* installs Apache + PHP, serves the portal at `/kumoportal/` on ports 80/443, and starts the `kumoportal-worker` service;
+* the worker runs the portal jobs as root, so the portal can manage KumoMTA on this machine and over SSH;
+* prints the first admin password and the portal SSH public key.
 
-**Updating:** `cd kumoportal && git pull && sudo LOCAL_SUDO=1 ./deploy/install.sh`, then press **Ctrl+Shift+R** in the browser. Your data in `/var/lib/kumoportal` is never touched by an update.
+**Updating:** `cd kumoportal && git pull && sudo bash install.sh`, then press **Ctrl+Shift+R** in the browser. Your data in `/var/lib/kumoportal` is never touched by an update.
 
 ## 2. Log in and add the server
 
-Open `https://<server-ip>:8090` and log in as `admin` with the printed password.
+Open `http(s)://<server-ip>/kumoportal/` and log in as `admin` with the printed password.
 
 ![Login](screenshots/01-login.png)
 
@@ -109,6 +108,10 @@ After assigning, a **DNS records** dialog lists what to create:
 Then **Save → Deploy**, and run **Get certificate** again so the TLS certificate covers the new names.
 
 > Adding an IP in the portal does not add it to the network card. The IP must already be configured on the server (netplan). The deploy pre-flight refuses IPs that are not on the server.
+
+### IP tunnel / detunnel (new in 2.0)
+
+Server → **IP tunnel**. Put the IPs in the box (one per line, commas or spaces; ranges like `203.0.113.10-20`), pick the network device (e.g. `ens3`) and click **Tunnel** to add them or **Detunnel** to remove them. Tunnelled IPs are written to `/etc/kumoportal/tunnel-ips.conf` and put back after a reboot by `kumoportal-ips.service`. The main IP and your SSH IP can never be detunnelled. After tunnelling, use **Discover IPs** above, tick the new IPs and **Deploy**.
 
 ## 6. Pools: how a message picks its IP
 
@@ -295,97 +298,7 @@ https://<your-portal>/live_logView?key=gzsj0NfCuRh63w12pVMYgf3UXbE_a7vj
 
 * The page shows totals, the per-IP table and the latest deliveries (recipients masked), with auto refresh, date and provider filters. Nothing else can be seen or changed.
 * Anyone with the link can open it, so share it carefully. **Regenerate** (the old link stops working) or **Switch off** at any time.
-* **Link without a port:** put Apache or nginx in front of the portal on port 443 and proxy everything to `https://127.0.0.1:8090`. The link then becomes `https://panel.example.com/live_logView?key=…`. Apache example:
-
-```apache
-<VirtualHost *:443>
-    ServerName panel.example.com
-    SSLEngine on
-    SSLCertificateFile    /etc/letsencrypt/live/panel.example.com/fullchain.pem
-    SSLCertificateKeyFile /etc/letsencrypt/live/panel.example.com/privkey.pem
-    SSLProxyEngine on
-    SSLProxyVerify none
-    SSLProxyCheckPeerName off
-    SSLProxyCheckPeerCN off
-    ProxyPreserveHost On
-    ProxyPass        / https://127.0.0.1:8090/
-    ProxyPassReverse / https://127.0.0.1:8090/
-</VirtualHost>
-```
-
-## 15. KUMO Force restart and Config check
-
-Both are in the left sidebar.
-
-**KUMO Force restart** is for when KumoMTA is stuck: `systemctl restart` hangs, the service shows *failed* or *start request repeated too quickly*, or a deploy never finishes. It runs these steps:
-
-1. stops a hung portal deploy and cancels stuck systemd jobs;
-2. kills kumod (SIGKILL). Queued mail is safe in the spool;
-3. runs `reset-failed`;
-4. validates the policy. If the live policy is broken, it restores the newest backup that validates;
-5. starts KumoMTA and waits until it is listening.
-
-![Force restart](screenshots/26-force.png)
-
-![Force restart job](screenshots/27-force-job.png)
-
-**Config check** is read-only. It checks that:
-
-* the policy files are present and match the portal;
-* the DKIM keys and TLS certificate exist;
-* the sending IPs are on the interface;
-* kumod is listening on every port;
-* the live policy validates.
-
-![Config check](screenshots/29-config-job.png)
-
-The result is one of:
-
-* `CONFIG_OK`: everything is fine;
-* *files differ*: the config on the server is valid but older than the portal's. Click **Deploy**;
-* *N problem(s)*: see the lines marked `MISSING` or `INVALID`.
-
-## 16. Console, Security check and job history
-
-![Console](screenshots/17-console.png)
-
-The Console has one-click commands (status, queue summary, ports, disk, latest log lines and more) and a command box. **Security check** checks OpenSSH against known CVEs, the SSH settings, the firewall, open relay and file permissions, and prints PASS / WARN / FAIL with fixes. See [SECURITY.md](SECURITY.md). Every command runs as a **job** with live output, and the job is kept in **Job history** for 30 days. Scripts that contain passwords are stored redacted.
-
-![Jobs](screenshots/23-jobs.png)
-
-## 17. Portal settings
-
-![Portal settings](screenshots/24-portal-settings.png)
-
-Here you manage:
-
-* **Portal users:** *admin* can change anything; *viewer* is read-only;
-* your own password;
-* the portal's SSH public key;
-* the **Audit log** of every change, deploy and command.
-
-## 18. SMTP settings for applications
-
-| Setting | Value |
-|---|---|
-| Host | the user's hostname (e.g. `mta1.example.com`), or its IP |
-| Port | 587 (recommended), 25, or any port you enabled (e.g. 2525) |
-| Encryption | **STARTTLS** (not SSL/465, not None) |
-| Authentication | on, **AUTH PLAIN** |
-| Username / password | from **SMTP Users → Credentials** |
-
-PHPMailer:
-
-```php
-$mail->isSMTP();
-$mail->Host       = 'mta1.example.com';
-$mail->Port       = 587;
-$mail->SMTPSecure = PHPMailer::ENCRYPTION_STARTTLS;
-$mail->SMTPAuth   = true;
-$mail->AuthType   = 'PLAIN';
-$mail->Username   = 'ip-203-0-113-10';
-$mail->Password   = '...';
-```
+* **Link without a port:** the PHP version is already served by Apache on 80/443, so the link is `https://<server>/kumoportal/live_logView?key=…`.
 
 ## 19. Troubleshooting
 
@@ -398,5 +311,5 @@ $mail->Password   = '...';
 | Deploy says *port already used* | Another program (postfix, exim) holds the port. Stop it, or choose another port. |
 | *start request repeated too quickly* / restart hangs | Use **KUMO Force restart**. |
 | Changes do not seem to apply | Run **Config check**. If it reports *files differ*, Deploy. |
-| Page shows an old version | Press Ctrl+Shift+R. If the banner says the service runs an old version: `systemctl restart kumoportal`. |
+| Page shows an old version | Press Ctrl+Shift+R. If the banner says the service runs an old version: `systemctl reload apache2`. |
 | Mail never leaves on port 25 | Your provider blocks outbound port 25. Test with `nc -vz gmail-smtp-in.l.google.com 25`. |

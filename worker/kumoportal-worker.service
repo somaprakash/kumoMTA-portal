@@ -1,0 +1,14 @@
+[Unit]
+Description=KumoPortal worker - runs portal jobs (deploy, restart, IP tunnel ...) as root
+After=network-online.target
+
+[Service]
+Type=simple
+Environment=KUMOPORTAL_SPOOL=/var/lib/kumoportal/agent
+ExecStart=/usr/bin/php /opt/kumoportal/worker/worker.php
+Restart=always
+RestartSec=2
+KillMode=process
+
+[Install]
+WantedBy=multi-user.target

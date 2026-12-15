@@ -78,7 +78,7 @@ sudo ufw default deny incoming
 sudo ufw allow OpenSSH                              # or: ufw allow from <YOUR-IP> to any port 22
 sudo ufw allow 25/tcp
 sudo ufw allow 587/tcp                              # and 2525 if you enabled it
-sudo ufw allow from <YOUR-OFFICE-IP> to any port 8090 proto tcp   # portal: never "Anywhere"
+sudo ufw allow 80,443/tcp   # portal (Apache, /kumoportal/) - use HTTPS and a strong admin password
 sudo ufw allow 80/tcp                               # only needed while Let's Encrypt runs
 sudo ufw enable
 ```
@@ -106,7 +106,7 @@ Never open **8000** (KumoMTA HTTP API: anyone could inject mail) or **8008** (TS
 | ☐ | `apt upgrade` done, unattended-upgrades on |
 | ☐ | openssh-server at or above the patched version (security check PASS) |
 | ☐ | SSH: keys only, root without password, fail2ban running |
-| ☐ | ufw active: 22 (restricted), 25, 587 open; 8090 only from your IP; 8000/8008 closed |
+| ☐ | ufw active: 22 (restricted), 25, 587 open; 80/443 for the portal (HTTPS); 8000/8008 closed |
 | ☐ | Relay hosts = `127.0.0.1` only; "Test all ports" shows no open-relay warning |
 | ☐ | Strong admin passwords, viewers for everyone else |
 | ☐ | Daily backup of `/var/lib/kumoportal` (see [SERVER-FILES-AND-CRON.md](SERVER-FILES-AND-CRON.md)) |

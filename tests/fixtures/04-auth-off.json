@@ -1,0 +1,135 @@
+{
+ "hostname": "smtp.example.com",
+ "smtp_listen": [
+  "0.0.0.0:25"
+ ],
+ "sources": [
+  {
+   "name": "ip-203-0-113-10",
+   "source_address": "203.0.113.10",
+   "ehlo_domain": "mta1.example.com",
+   "note": "line1\nline2"
+  },
+  {
+   "name": "ip-203-0-113-11",
+   "source_address": "203.0.113.11",
+   "ehlo_domain": "mta2.example.com",
+   "note": ""
+  },
+  {
+   "name": "ip-203-0-113-12",
+   "source_address": "203.0.113.12",
+   "ehlo_domain": "mta3.example.com",
+   "note": ""
+  },
+  {
+   "name": "ip-off",
+   "source_address": "203.0.113.13",
+   "enabled": false
+  }
+ ],
+ "pools": [
+  {
+   "name": "main",
+   "members": [
+    {
+     "source": "ip-203-0-113-10",
+     "weight": 3
+    },
+    {
+     "source": "ip-203-0-113-11",
+     "weight": "1"
+    },
+    {
+     "source": "ip-off"
+    }
+   ]
+  },
+  {
+   "name": "ip-203-0-113-12",
+   "members": [
+    {
+     "source": "ip-203-0-113-12"
+    }
+   ]
+  }
+ ],
+ "default_pool": "main",
+ "tenants": [
+  {
+   "name": "old",
+   "pool": "main"
+  }
+ ],
+ "dkim": [
+  {
+   "domain": "example.com",
+   "selector": "s202612"
+  },
+  {
+   "domain": "news.example.org",
+   "selector": "k1",
+   "algo": "ed25519"
+  }
+ ],
+ "listener_domains": [
+  {
+   "domain": "bounce.example.com",
+   "log_oob": 1,
+   "log_arf": "yes"
+  }
+ ],
+ "shaping": [
+  {
+   "domain": "gmail.com",
+   "source": "ip-203-0-113-10",
+   "settings": {
+    "max_message_rate": "50 / h",
+    "connection_limit": "2",
+    "enable_tls": "Required"
+   }
+  },
+  {
+   "domain": "default",
+   "settings": {
+    "connection_limit": 10,
+    "max_message_rate": "100/s",
+    "idle_timeout": "60s",
+    "enable_tls": "Opportunistic",
+    "max_ready": ""
+   }
+  },
+  {
+   "domain": "yahoo.com",
+   "settings": {
+    "max_deliveries_per_connection": 20
+   }
+  }
+ ],
+ "smtp_auth": {
+  "enabled": false
+ },
+ "smtp_users": [
+  {
+   "username": "ip-203-0-113-10",
+   "salt": "abc",
+   "hash": "0000000000000000000000000000000000000000000000000000000000000000",
+   "pool": "main",
+   "allow_override": false
+  },
+  {
+   "username": "ip-203-0-113-12",
+   "salt": "def",
+   "hash": "1111111111111111111111111111111111111111111111111111111111111111",
+   "pool": "ip-203-0-113-12",
+   "note": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+  },
+  {
+   "username": "off-user",
+   "salt": "q",
+   "hash": "2222222222222222222222222222222222222222222222222222222222222222",
+   "pool": "main",
+   "enabled": false
+  }
+ ]
+}

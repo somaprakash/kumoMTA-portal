@@ -77,6 +77,25 @@ Open `http://<server>/live_logView/`. For `https://` without a port, use the sam
 
 Check: open `/live_logView/api.php` in the browser. You should get JSON. If you see `Cannot read /var/log/kumomta`, the `setfacl` step is missing.
 
+## Update an existing live_logView (live server status)
+
+Already running live_logView and only want the new live status section (traffic in/out, queues `SITE SOURCE PROTO D T C Q`, scheduled queue)? Run this on the server:
+
+```bash
+curl -fsSL -o /tmp/update-status.sh https://raw.githubusercontent.com/somaprakash/kumoMTA-portal/php-ported-version/live_logView/update-status.sh
+sudo bash /tmp/update-status.sh                               # folder /opt/kumoportal/live_logView
+sudo bash /tmp/update-status.sh /var/www/html/live_logView    # or give your folder
+```
+
+What the script does:
+
+* keeps a backup as `<folder>.bak-YYYY-MM-DD`;
+* downloads `lib/Status.php` and `app.js`;
+* edits `api.php`, `index.php` and `config.php` with `sed`;
+* checks every file with `php -l`.
+
+It is safe to run twice. To undo: `rm -rf <folder> && mv <folder>.bak-YYYY-MM-DD <folder>`.
+
 ## Settings (`config.php`)
 
 | Key | Default | Meaning |

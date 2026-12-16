@@ -6,7 +6,7 @@ DirectoryIndex index.php
     RewriteRule ^mainIp=([^/]+)/?$ index.php?ips=$1 [L,QSA]
 </IfModule>
 # never serve the library or config files directly
-<FilesMatch "^(config\.php|.*\.md)$">
+<FilesMatch "^(config\.php|.*\.md|.*\.sh)$">
     Require all denied
 </FilesMatch>
 RedirectMatch 404 /lib/

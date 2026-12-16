@@ -67,7 +67,7 @@ final class LogReader
             throw new RuntimeException("$dir does not exist yet - KumoMTA has not written any delivery log. Send a test mail, or check log_dir in config.php.");
         }
         if (!is_dir($dir) || !is_readable($dir) || !is_executable($dir)) {
-            $u = function_exists('posix_geteuid') ? (posix_getpwuid(posix_geteuid())['name'] ?? 'www-data') : 'www-data';
+            $u = function_exists('posix_geteuid') ? (posix_getpwuid(posix_geteuid())['name'] ?? 'www-data') : 'www-data / apache';
             throw new RuntimeException("Cannot read $dir - the web server user ($u) has no read access. Fix on the server: "
                 . "sudo setfacl -R -m u:$u:rX $dir && sudo setfacl -d -m u:$u:rX $dir   (or click Deploy in KumoPortal / run install.sh again - both do this)");
         }

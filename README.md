@@ -9,7 +9,7 @@ A PowerMTA-style web control panel for [KumoMTA](https://kumomta.com), rebuilt w
 
 > All IPs and domains in this repository are documentation examples (`203.0.113.x`, `198.51.100.x`, `example.com`).
 
-## Install (Ubuntu 22.04 / 24.04, Debian 12)
+## Install (Ubuntu 22.04 / 24.04, Debian 12, Rocky Linux / AlmaLinux 8 and 9)
 
 ```bash
 git clone -b php-ported-version https://github.com/somaprakash/kumoMTA-portal.git
@@ -17,9 +17,16 @@ cd kumoMTA-portal
 sudo bash install.sh
 ```
 
-The installer does the following:
+The installer **detects the OS** and does the following:
 
-1. Installs `apache2`, `php`, `php-sqlite3`, `php-cli`, `zstd`, `openssh-client` and `openssl`.
+| | Ubuntu / Debian | Rocky / AlmaLinux 8–9 |
+|---|---|---|
+| Web server | `apache2` + mod_php | `httpd` + `php-fpm` (PHP module stream switched to 8.3/8.2/8.1) |
+| Web user | `www-data` | `apache` |
+| Firewall | ufw (if active) | firewalld (if active) |
+| Extra | | SELinux labels for `/opt/kumoportal`, `/var/lib/kumoportal`, `/var/log/kumomta` |
+
+1. Installs Apache, PHP 8.1+, `zstd`, `acl`, cron, `openssh` and `openssl`.
 2. Copies the app to `/opt/kumoportal`. Only `/opt/kumoportal/public` is reachable from the web.
 3. Uses the data folder `/var/lib/kumoportal`, owned by `www-data`. This is the **same database the 1.x Python portal used**, so your servers, users, SMTP passwords and versions carry over. The old `kumoportal` Python service is stopped and disabled.
 4. Starts `kumoportal-worker.service`. This is a small PHP program running as root that executes the portal's jobs (deploy, restarts, IP tunnel, and so on).
@@ -28,7 +35,9 @@ The installer does the following:
 
 It prints the first admin password and the portal's SSH public key at the end.
 
-* Forgot the admin password? Run `sudo bash install.sh --reset-admin-password`.
+* 7. Installs the **maintenance cron jobs** (see below).
+
+Forgot the admin password? Run `sudo bash install.sh --reset-admin-password`.
 * Upgrade: `git pull && sudo bash install.sh`.
 
 ## How it works
@@ -95,6 +104,18 @@ Untick anything you don't want, add extra ports if needed (`2525, 53/udp`), and 
   * adds a renewal hook so the copy stays fresh.
 * **Wide relay range:** a `relay_hosts` entry such as `x.x.x.0/24` shows a WARNING in Deploy and Config check. Every machine in that range could relay through the server, so use single IPs (/32).
 
+## Maintenance cron jobs (installed automatically)
+
+`install.sh` puts three scripts in `/usr/local/sbin` and the schedule in `/etc/cron.d/kumoportal-maintenance`. Everything is logged to `/var/log/kp-maintenance.log`.
+
+| Script | When | What it does |
+|---|---|---|
+| `kp-watchdog.sh` | every 2 min | <ul><li>Starts Apache/httpd, php-fpm, kumomta, TSA or the worker if one is down.</li><li>Restarts Apache if it stops answering (no answer or 5xx).</li><li>Re-opens 80/443 if the firewall is on but they are closed.</li></ul> |
+| `kp-logclean.sh` | hourly | Deletes logs older than 48 h: KumoMTA delivery logs, rotated Apache and system logs, and the journal. The live log file is never touched. |
+| `kp-safe-restart.sh` | daily 22:40 server time (04:10 IST if the server is UTC) | <ul><li>Restarts KumoMTA **only if its config validates**. Queued mail stays in the spool.</li><li>Reloads Apache and php-fpm gracefully, and restarts the worker.</li></ul> |
+
+The watchdog and the safe restart skip their work while a portal Deploy is running. Change the times in `/etc/cron.d/kumoportal-maintenance`.
+
 ## Public live log link
 
 **Live monitor → Public link** creates `https://<server>/kumoportal/live_logView?key=…`. This is a read-only page with no login, PowerMTA-style categories and masked recipients. Regenerate or disable it at any time.
@@ -103,7 +124,7 @@ Untick anything you don't want, add extra ports if needed (`2525, 53/udp`), and 
 
 * **HTTPS for the portal:** install a certificate for Apache, e.g. `certbot --apache -d portal.example.com`.
 * **Let's Encrypt for SMTP (button in SMTP Users):** briefly stops Apache while certbot runs in standalone mode, then starts it again. Certificates are copied to `/opt/kumomta/etc/tls/` so `kumod` can read them.
-* **Requirements:** PHP ≥ 8.1 with `pdo_sqlite`, `openssl`, `mbstring`.
+* **Requirements:** Ubuntu 22.04+/Debian 12 or Rocky/Alma/RHEL 8–9, PHP ≥ 8.1 with `pdo_sqlite`, `openssl`, `mbstring`. The installer handles this.
 
 ## Fixes applied
 

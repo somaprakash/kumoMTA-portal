@@ -6,6 +6,8 @@
 - Same database and data folder as 1.x (`/var/lib/kumoportal`): servers, users, SMTP passwords, versions and the public link keep working. Generated KumoMTA files are byte-for-byte the same as 1.4.5 (`php tests/run.php`).
 - Root jobs run by `kumoportal-worker` (PHP CLI). Server-side helpers (log reader, SMTP / port tests, suspension resume) are PHP.
 - **New: IP tunnel tab.** Tunnel (add) or detunnel (remove) IPs on a chosen network device. Kept after reboot by `kumoportal-ips.service`, main / SSH IP protected.
+- **OS detection:** `install.sh` installs on Ubuntu/Debian (apache2 + mod_php, ufw) and Rocky/AlmaLinux/RHEL 8–9 (httpd + php-fpm, PHP 8.1+ module stream, firewalld, SELinux labels).
+- **Maintenance cron jobs installed automatically:** watchdog every 2 min (restarts Apache/php-fpm/KumoMTA/worker if down or hung, re-opens 80/443), log cleanup older than 48 h (hourly), safe daily restart (KumoMTA only if the config validates). Scripts in `maintenance/`.
 - **Fix:** live_logView `Cannot read /var/log/kumomta` - installer, Install and Deploy now always give www-data read access to the logs; clearer error with the fix command ([#8](docs/FIXES.md)).
 - **live_logView on Apache + PHP:** `install.sh` now serves `/live_logView/` and `/live_logView/mainIp=IP1,IP2` through Apache (Alias + rewrite) and gives `www-data` read-only access to the KumoMTA logs (setfacl).
 - **New: Firewall tab.** Opens SSH (detected), the SMTP ports, 80 and 443 in one click, blocks the rest and turns on ufw/firewalld.

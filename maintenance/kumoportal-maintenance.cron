@@ -1,0 +1,7 @@
+# KumoPortal maintenance - installed by install.sh (log: /var/log/kp-maintenance.log).
+# Times are in the server's timezone (check: timedatectl). 22:40 UTC = 04:10 IST.
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin
+*/2 * * * * root /usr/local/sbin/kp-watchdog.sh
+7 * * * *   root /usr/local/sbin/kp-logclean.sh
+40 22 * * * root /usr/local/sbin/kp-safe-restart.sh

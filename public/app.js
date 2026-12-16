@@ -102,7 +102,7 @@ async function route() {
       ME = me.user;
       if (me.version !== UI_VERSION && !document.getElementById('stale')) {
         document.body.prepend(h('div', { id: 'stale', class: 'errors', style: 'margin:0;border-radius:0;text-align:center' },
-          `The portal service is running version ${me.version} but this page is ${UI_VERSION}. Run "systemctl reload apache2" on the server, then press Ctrl+Shift+R.`));
+          `The portal service is running version ${me.version} but this page is ${UI_VERSION}. Run "systemctl reload apache2" (Rocky/Alma: "systemctl reload httpd") on the server, then press Ctrl+Shift+R.`));
       }
     } catch (e) { ME = null; }
   }

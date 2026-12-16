@@ -1,10 +1,10 @@
 # live_logView: KumoMTA live delivery log (PHP + HTML + Tailwind + JS)
 
-This is a stand-alone page that shows KumoMTA's delivery log the way PowerMTA does:
+This is a stand-alone page that shows KumoMTA's delivery log in one page:
 
 * **totals**: received, relayed, delayed, failed, delivery rate;
 * the **per-IP** table;
-* **errors by category**, using the PowerMTA bounce categories, with what each one means and what to do;
+* **errors by category**, using standard bounce categories, with what each one means and what to do;
 * the **latest deliveries** with time, IP, from, masked recipient, status, category and the remote server's reply.
 
 It works without the portal and without a login. It needs only PHP on the KumoMTA server.
@@ -14,6 +14,28 @@ https://example.com/live_logView/                                   all IPs
 https://example.com/live_logView/mainIp=203.0.113.10                one IP
 https://example.com/live_logView/mainIp=203.0.113.10,203.0.113.11   several IPs (comma separated, as many as you like)
 ```
+
+**Live server status (top of the page, refreshed with the page):**
+
+* **Traffic in / out:** messages received, rejected and data in; delivered, deferred, failed and data out. It shows the last 1 min, 10 min and 1 hour, the average rate, and a per-minute chart of the last hour.
+* **Queues right now:** one row per destination and sending IP, with these columns:
+
+  | Column | Meaning |
+  |---|---|
+  | SITE | the receiving mail servers |
+  | SOURCE | the sending IP |
+  | PROTO | the protocol |
+  | D | delivered |
+  | T | temporary failures |
+  | C | open connections |
+  | Q | messages waiting |
+  | STATE | e.g. suspended |
+
+  You can filter by site or IP.
+* **Scheduled queue per domain:** mail waiting for a retry, with tenants/pools.
+* **Connections in / out**, and the ready and scheduled queue totals.
+
+Queues come from KumoMTA's local HTTP API (`kumo_http`, default `http://127.0.0.1:8000`: `/metrics` and `/api/admin/ready-q-states/v1`). D and T count since KumoMTA last started. Traffic comes from the delivery logs. With `mainIp=` links everything is filtered to those IPs. Inbound and the scheduled queue are not per IP, so inbound is hidden and the scheduled queue shows all domains.
 
 It has auto refresh (15, 30 or 60 seconds), a date picker (in the viewer's timezone) and a provider filter (Gmail, Yahoo, Outlook, AOL, Comcast). Click a category to show only those rows.
 
@@ -25,7 +47,7 @@ It has auto refresh (15, 30 or 60 seconds), a date picker (in the viewer's timez
 | `app.js` | draws the page and refreshes it (vanilla JS) |
 | `api.php` | JSON for the page: reads the logs, filters by IP, caches for 15 s |
 | `lib/LogReader.php` | reads KumoMTA's zstd JSON logs and builds the statistics |
-| `lib/Classifier.php` | turns every SMTP reply into a PowerMTA bounce category |
+| `lib/Classifier.php` | turns every SMTP reply into a standard bounce category |
 | `config.php` | settings: log folder, optional access key, masking, cache |
 | `.htaccess` / `nginx.conf.example` | the pretty `mainIp=` links |
 
@@ -65,6 +87,9 @@ Check: open `/live_logView/api.php` in the browser. You should get JSON. If you 
 | `mask_recipients` | `true` | `cu****12@gmail.com` instead of the full address |
 | `max_rows` | `300` | how many latest rows the page shows |
 | `cache_seconds` | `15` | the logs are read at most once every 15 s, however many people watch |
+| `kumo_http` | `http://127.0.0.1:8000` | KumoMTA HTTP API for the queue tables (the `http_listener` address) |
+| `status_cache_seconds` | `5` | live status cache |
+| `show_status` | `true` | `false` hides the live status section |
 | `zstdcat` | `zstdcat` | path of the zstd reader |
 
 **Privacy note:** your sending IPs are public, because they appear in the headers of every email you send. Without an `access_key`, anyone who guesses `/live_logView/` can see your delivery statistics. Recipients stay masked either way. For a client link, set an `access_key` and share `…/live_logView/mainIp=…?key=…`.

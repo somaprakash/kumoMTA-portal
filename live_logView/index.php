@@ -13,7 +13,7 @@ if (!lv_key_ok()) {
 $ips = lv_ips();
 // where api.php lives, relative to this script (works at /live_logView/ and /live_logView/mainIp=...)
 $base = rtrim(str_replace('\\', '/', dirname($_SERVER['SCRIPT_NAME'] ?? '/live_logView/index.php')), '/');
-$boot = ['api' => $base . '/api.php', 'ips' => $ips, 'key' => (string)($_GET['key'] ?? '')];
+$boot = ['api' => $base . '/api.php', 'ips' => $ips, 'key' => (string)($_GET['key'] ?? ''), 'status' => (bool)($cfg['show_status'] ?? true)];
 $title = htmlspecialchars((string)($cfg['title'] ?? 'Live delivery log'), ENT_QUOTES);
 ?><!doctype html>
 <html lang="en">
@@ -27,6 +27,7 @@ $title = htmlspecialchars((string)($cfg['title'] ?? 'Live delivery log'), ENT_QU
 <style>
   .bar { display:flex; height:8px; border-radius:4px; overflow:hidden; background:#e5e7eb; min-width:110px }
   .bar i { display:block }
+  .num { font-variant-numeric: tabular-nums }
 </style>
 </head>
 <body class="bg-slate-100 text-slate-800 text-sm">

@@ -26,6 +26,15 @@ return [
     // Seconds the result is cached, so many viewers / fast refresh do not re-read the logs
     'cache_seconds' => 15,
 
+    // KumoMTA's local HTTP API (for the live queue tables). Must be the http_listener address (default 127.0.0.1:8000).
+    'kumo_http' => 'http://127.0.0.1:8000',
+
+    // Seconds the live status (traffic + queues) is cached
+    'status_cache_seconds' => 5,
+
+    // Show the live status section (traffic in/out, queues) at the top of the page
+    'show_status' => true,
+
     // Path of the zstdcat binary (package "zstd")
     'zstdcat' => 'zstdcat',
 ];

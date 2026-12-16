@@ -81,6 +81,7 @@ if command -v selinuxenabled >/dev/null 2>&1 && selinuxenabled; then
   semanage fcontext -a -t httpd_sys_content_t "$APP(/.*)?" 2>/dev/null || semanage fcontext -m -t httpd_sys_content_t "$APP(/.*)?"
   semanage fcontext -a -t httpd_sys_rw_content_t "$DATA(/.*)?" 2>/dev/null || semanage fcontext -m -t httpd_sys_rw_content_t "$DATA(/.*)?"
   restorecon -R "$APP" "$DATA"
+  setsebool -P httpd_can_network_connect 1   # live_logView reads queues from KumoMTA's API on 127.0.0.1:8000
 fi
 
 as_web php "$APP/bin/kumoportal.php" init

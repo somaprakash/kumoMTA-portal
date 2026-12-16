@@ -2,6 +2,7 @@
 /**
  * JSON API for the live log page.
  * GET api.php?date=YYYY-MM-DD&tz=330&ips=1.2.3.4,5.6.7.8&provider=gmail[&key=...]
+ * GET api.php?view=status&ips=...   live traffic in/out and queues
  */
 declare(strict_types=1);
 require __DIR__ . '/lib/common.php';
@@ -23,6 +24,22 @@ function out(int $code, array $body): never
 if (!lv_key_ok()) out(403, ['error' => 'Wrong or missing access key.']);
 
 $cfg = lv_config();
+
+// GET api.php?view=status&ips=...  -> live traffic in/out + queues (cached a few seconds, one reader at a time)
+if (($_GET['view'] ?? '') === 'status') {
+    require __DIR__ . '/lib/Status.php';
+    $ips = lv_ips();
+    $cf = sys_get_temp_dir() . '/kumo-status-' . sha1(json_encode([$ips, $cfg['log_dir'], $cfg['kumo_http'] ?? ''])) . '.json';
+    $ttl = max(3, (int)($cfg['status_cache_seconds'] ?? 5));
+    if (is_file($cf) && time() - filemtime($cf) < $ttl) { echo file_get_contents($cf); exit; }
+    $lk = fopen($cf . '.lock', 'c');
+    if ($lk) flock($lk, LOCK_EX);
+    if (is_file($cf) && time() - filemtime($cf) < $ttl) { echo file_get_contents($cf); exit; }
+    $json = json_encode((new Status($cfg))->build($ips), JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
+    @file_put_contents($cf, $json, LOCK_EX);
+    echo $json;
+    exit;
+}
 $tz = (int)($_GET['tz'] ?? 0);
 $tz = max(-840, min(840, $tz));
 $date = (string)($_GET['date'] ?? '');

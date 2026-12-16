@@ -16,6 +16,7 @@ if [ -n "$KP_WU" ]; then
         semanage fcontext -a -t httpd_sys_content_t "$p(/.*)?" 2>/dev/null || semanage fcontext -m -t httpd_sys_content_t "$p(/.*)?" 2>/dev/null
         restorecon -R "$p" 2>/dev/null
       done
+      setsebool -P httpd_can_network_connect 1 2>/dev/null   # live queue tables: PHP -> KumoMTA API 127.0.0.1:8000
     fi
     echo "==> Log read access for the web server ($KP_WU, live_logView): OK"
   fi
